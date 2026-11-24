@@ -1,0 +1,12 @@
+# Public DevOps agents relevant to HerAgent
+
+Primary-source review, 18 November 2026. These projects are useful comparisons, but none of the reviewed tools claims to discover an unfamiliar project's full deployment route and bring that entire system up from distributed repository documentation.
+
+| Project | What it does | Lesson for HerAgent | Limit of comparison |
+| --- | --- | --- | --- |
+| [K8sGPT](https://github.com/k8sgpt-ai/k8sgpt) | Scans Kubernetes resources with codified analyzers and optionally uses an LLM to explain selected findings. | Filter raw operational data before it enters model context. The analyzer result is more useful than dumping an entire cluster inventory. | Kubernetes diagnosis and triage, not general multi-source deployment. |
+| [HolmesGPT](https://github.com/HolmesGPT/holmesgpt) | Uses an agentic investigation loop over live observability sources. Its README describes server-side filtering, output transformers, streaming large results to disk, and output budgets. | Keep large tool results outside the prompt and return only the slice relevant to the current question. Read-only investigation can be the default permission tier; mutation needs a separate boundary. | Primarily incident investigation and root-cause analysis, not an installation agent. |
+| [kubectl-ai](https://github.com/GoogleCloudPlatform/kubectl-ai) | Offers an interactive assistant for Kubernetes operations with command tools and optional persisted sessions. | Study its simple command interface and session persistence before adding custom retrieval machinery. | Scope is Kubernetes operations; a repository's deployment route and non-Kubernetes prerequisites are outside its stated core purpose. |
+| [AIOpsLab](https://github.com/microsoft/AIOpsLab) | Provides microservice environments, fault injection, telemetry, and an interactive AIOps benchmark. | Use controlled faults and environment-level checks to evaluate recovery and cost. | This is primarily an environment and benchmark for agents, not a general deployment agent. |
+
+The practical design hypothesis is to retain a small observe–decide–act loop, but control *what evidence reaches the model*: source file ranges with explicit omissions, targeted live-state results, and a short record of relevant prior observations. Test this against the existing approach on matched clean deployments. A smaller prompt alone is not evidence of better deployment quality.

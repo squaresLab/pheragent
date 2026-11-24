@@ -59,3 +59,7 @@ research_plan.md
 .vscode/
 *.swp
 *.swo
+.codex
+
+# graphifyy
+graphify-out/*

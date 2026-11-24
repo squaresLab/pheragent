@@ -25,8 +25,8 @@ uv run ruff check .
 
 A task file names the goal, source repositories, target environment, safety
 limits, and runtime and request budgets. The agent inspects the sources and
-target, then chooses one useful deployment step at a time. It records durable
-facts and milestone summaries in run notes. The task does not need to list components.
+target, writes a short, revisable plan, then chooses one useful deployment step
+at a time. The task does not need to list components.
 
 ```bash
 uv run pheragent deploy path/to/task.yaml \
@@ -52,10 +52,12 @@ For a Kubernetes task, set an explicit `environment.context` and, if needed,
 cluster. A generic MOSIP task using the current deployment repository is
 [agent.yaml](configs/deployment/mosip/agent.yaml).
 
-Each run writes `task.json`, `sources.json`, `events.jsonl`, `run_notes.md`,
-`final-report.json`, and `runbook.sh`. Run notes retain selected facts, repairs,
-the current step, and milestone summaries. They are rebuilt from the append-only
-event log on resume. Command output is streamed and saved under
+Each run writes `task.json`, `sources.json`, `events.jsonl`, `plan.md`,
+`final-report.json`, and `runbook.sh`. The model edits `plan.md` with shell
+commands. The plan is passed to the model on each decision and rebuilt from
+those edits in the append-only event log on resume.
+The log also records model requests, responses, approval decisions, and command
+starts and results. Command output is streamed and saved under
 `actions/`. Repository commands run from isolated source directories under
 `workspace/`, using Git worktrees when available. Acquired snapshots remain
 unchanged. `events.jsonl` is the
@@ -80,20 +82,18 @@ still depends on what the agent discovered, so the final report preserves all
 not-deployed reasons for human review.
 
 `runbook.sh` replays only cited successful changes and checks. Its prerequisites
-name required inputs and pinned sources; its final section runs recorded system
-checks. Add route-independent outcomes to a task when you know them:
+name required inputs and pinned sources. You can optionally add a final acceptance
+check to the task:
 
 ```yaml
 task:
   objective: Deploy the application
-  invariants:
-    user-flow: A user can complete the primary workflow
+  check: ["curl", "-fsS", "http://localhost:8080/health"]
 ```
 
-The agent can also record source-discovered invariants. If a component or system
-check is missing, the runbook says `INCOMPLETE` and exits before changing the
-target. Review and replay it against a clean target before treating it as a
-reusable deployment recipe. Sensitive inputs are referenced rather than embedded;
+The runbook executes the deployment and verification steps for each recorded
+component, followed by the optional final acceptance check. Review and replay
+it against a clean target before treating it as a reusable deployment recipe. Sensitive inputs are referenced rather than embedded;
 the original run path is not used. Review the script before
 sharing it because command output and source edits can contain unrecognized secrets.
 

@@ -1,0 +1,16 @@
+name: ablation-components
+model: gpt-5.6-terra
+trials: 3
+replay: true
+tasks:
+  - name: clean-service
+    task: src/pheragent/evaluation/tasks/synthetic/clean-service/task.yaml
+  - name: unwired-secret
+    task: src/pheragent/evaluation/tasks/synthetic/unwired-secret/task.yaml
+  - name: stale-readme
+    task: src/pheragent/evaluation/tasks/synthetic/stale-readme/task.yaml
+variants:
+  baseline: [plan, recent_history:10, repeat_guard:3, budget]
+  no-plan: [recent_history:10, repeat_guard:3, budget]
+  no-repeat-guard: [plan, recent_history:10, budget]
+  no-budget: [plan, recent_history:10, repeat_guard:3]

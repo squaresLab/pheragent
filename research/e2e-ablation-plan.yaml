@@ -1,0 +1,13 @@
+name: e2e-ablation-plan
+model: gpt-5.6-terra
+trials: 1
+replay: true
+timeout: 1800
+tasks:
+  - name: umami
+    task: src/pheragent/evaluation/tasks/train/umami/task.yaml
+  - name: opentelemetry-demo
+    task: src/pheragent/evaluation/tasks/train/opentelemetry-demo/task.yaml
+variants:
+  baseline: [plan, recent_history:10, repeat_guard:3, budget]
+  no-plan: [recent_history:10, repeat_guard:3, budget]
