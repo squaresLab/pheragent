@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
 import re
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -202,6 +204,8 @@ def _stream_command(
                         os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
     process.wait()
+    with log_path.open("rb") as output_log:
+        output_sha256 = hashlib.file_digest(output_log, "sha256").hexdigest()
     truncated = output_characters > output_limit
     if truncated:
         end = output_characters - output_limit // 2
@@ -217,6 +221,7 @@ def _stream_command(
         "duration_seconds": round(time.monotonic() - started, 2),
         "timed_out": timed_out,
         "output_log": str(log_path),
+        "output_sha256": output_sha256,
         "output_truncated": truncated,
         "output_characters": output_characters,
         "output_lines": output_lines,
@@ -259,10 +264,38 @@ def _read_only(command: list[str]) -> bool:
     executable = Path(command[0]).name
     if executable == "sed":
         return (
-            len(command) == 4
+            len(command) >= 4
             and command[1] == "-n"
             and re.fullmatch(r"\d+(?:,\d+)?p", command[2]) is not None
+            and not any(arg == "-i" or arg.startswith("-i") for arg in command)
         )
+    if executable in {"curl", "wget"}:
+        mutating_flags = {
+            "-d",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-urlencode",
+            "-F",
+            "--form",
+            "-T",
+            "--upload-file",
+            "--post-data",
+            "--post-file",
+        }
+        has_mutating = any(
+            part in mutating_flags or any(part.startswith(m + "=") for m in mutating_flags)
+            for part in command[1:]
+        )
+        methods = {part.upper() for part in command[1:]}
+        return not has_mutating and not (methods & {"POST", "PUT", "DELETE", "PATCH"})
+    if (
+        executable in {"sh", "bash"}
+        and len(command) >= 3
+        and command[1] == "-c"
+        and command[2].strip().startswith(("test ", "[ "))
+    ):
+        return True
     if executable in _READ_COMMANDS:
         return True
     words = [part.casefold().replace("_", "-") for part in command[1:] if not part.startswith("-")]
@@ -272,8 +305,7 @@ def _read_only(command: list[str]) -> bool:
         words = words[1:]
     if executable in {"aws", "az", "gcloud"}:
         return any(
-            word in _READ_VERBS
-            or word.startswith(("describe-", "get-", "list-"))
+            word in _READ_VERBS or word.startswith(("describe-", "get-", "list-"))
             for word in words[:3]
         )
     if executable == "terraform" and words[:1] == ["state"]:
@@ -292,7 +324,15 @@ def _risk(command: list[str]) -> str | None:
     if tokens & {"dns", "expose", "ingress", "loadbalancer", "nodeport", "public"}:
         return "public endpoint change"
     host_commands = {
-        "sudo", "apt", "apt-get", "dnf", "yum", "zypper", "snap", "systemctl", "service"
+        "sudo",
+        "apt",
+        "apt-get",
+        "dnf",
+        "yum",
+        "zypper",
+        "snap",
+        "systemctl",
+        "service",
     }
     if executable in host_commands or tokens & host_commands:
         return "host-level change"
@@ -303,9 +343,7 @@ def _risk(command: list[str]) -> str | None:
         part.startswith(("/boot/", "/dev/", "/etc/", "/opt/", "/usr/", "/var/"))
         for part in command[1:]
     )
-    file_commands = {
-        "chmod", "chown", "cp", "install", "ln", "mkdir", "mv", "sed", "tee", "touch"
-    }
+    file_commands = {"chmod", "chown", "cp", "install", "ln", "mkdir", "mv", "sed", "tee", "touch"}
     if executable in file_commands and system_path:
         return "host-level change"
     return None
@@ -374,23 +412,41 @@ def execute_command(
     stdin_value: str | None = None,
     stdin_sensitive: bool = False,
     log_path: Path,
+    on_event: Callable[[str, dict], None] | None = None,
 ) -> dict:
+    def record(event: str, **data) -> None:
+        if on_event:
+            on_event(event, data)
+
     policy = classify_command(decision.command, task)
+    record("policy_decision", command=decision.command, policy=policy)
     if policy.startswith("denied"):
         return {"status": "policy_denied", "reason": policy}
     if not enabled and not _read_only(decision.command):
         return {"status": "dry_run", "reason": "pass --execute", "policy": policy}
     if policy.startswith("high_risk_approval"):
-        if not sys.stdin.isatty():
-            return {"status": "approval_required", "reason": policy}
-        print(
-            f"Approve HIGH-RISK action on {task.environment.context or task.environment.type}?\n"
-            f"Command: {shlex.join(target_command(decision.command, task))}\n"
-            f"Reason: {decision.reason}\nPolicy: {policy}\n[type approve/N] ",
-            end="",
-            flush=True,
-        )
-        if input().strip().casefold() != "approve":
+        record("approval_requested", command=decision.command, policy=policy)
+        if os.getenv("PHERAGENT_AUTO_APPROVE", "").lower() in {"1", "true", "yes"}:
+            approved = True
+            record("approval_answered", approved=True, command=decision.command, auto=True)
+        else:
+            if not sys.stdin.isatty():
+                record("approval_unavailable", reason="interactive terminal required")
+                return {"status": "approval_required", "reason": policy}
+            target = task.environment.context or task.environment.type
+            print(
+                f"Approve HIGH-RISK action on {target}?\n"
+                f"Command: {shlex.join(target_command(decision.command, task))}\n"
+                f"Reason: {decision.reason}\nPolicy: {policy}\n[type approve/N] ",
+                end="",
+                flush=True,
+            )
+            try:
+                approved = input().strip().casefold() == "approve"
+            except EOFError, KeyboardInterrupt:
+                approved = False
+            record("approval_answered", approved=approved, command=decision.command)
+        if not approved:
             return {"status": "declined", "reason": "human declined action"}
     if task.environment.type == "kubernetes" and decision.command[0] not in {"kubectl", "helm"}:
         current = _run(["kubectl", "config", "current-context"], task)
@@ -404,6 +460,7 @@ def execute_command(
         command = target_command(decision.command, task)
     except ValueError as exc:
         return {"status": "needs_revision", "reason": str(exc)}
+    record("command_started", command=command, working_directory=str(cwd), output_log=str(log_path))
     execution = _stream_command(
         command,
         task,
@@ -418,5 +475,6 @@ def execute_command(
         "policy": policy,
         "state_changing": not _read_only(decision.command),
         "command": command,
+        "working_directory": str(cwd.relative_to(workspace.resolve())),
         "execution": execution,
     }

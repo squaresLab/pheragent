@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pheragent.deployment.history import RunHistory, _source_location
+from pheragent.deployment.history import RunHistory, _runbook_command, _source_location
 from pheragent.deployment.task import DeploymentTask
 
 
@@ -21,28 +21,14 @@ def test_runbook_source_location_omits_url_credentials() -> None:
     )
 
 
-def test_latest_notes_rebuild_from_append_only_events(tmp_path: Path) -> None:
+def test_latest_plan_rebuilds_from_append_only_events(tmp_path: Path) -> None:
     history = RunHistory(tmp_path)
-    history.append("note_recorded", key="database-host", text="old host", evidence_events=[1])
-    history.append("note_recorded", key="database-host", text="new host", evidence_events=[2])
-    history.append("note_recorded", key="progress-summary", text="Database verified")
+    history.append("plan_updated", content="- [ ] Database", source="shell")
+    history.append("plan_updated", content="- [x] Database", source="shell")
 
     restored = RunHistory(tmp_path)
-    assert list(restored.notes()) == ["database-host", "progress-summary"]
-    assert "new host" in restored.render_notes()
-    assert "old host" not in restored.render_notes()
-    assert len(restored.events()) == 3
-
-
-def test_note_index_keeps_recent_keys_only(tmp_path: Path) -> None:
-    history = RunHistory(tmp_path)
-    for number in range(45):
-        history.append("note_recorded", key=f"fact-{number}", text="x" * 200)
-
-    index = history.note_index()
-    assert len(index) == 40
-    assert "fact-0" not in index
-    assert index["fact-44"] == "x" * 120
+    assert restored.latest_plan() == "- [x] Database"
+    assert len(restored.events()) == 2
 
 
 def test_recent_decisions_pairs_results_and_keeps_ten(tmp_path: Path) -> None:
@@ -51,10 +37,9 @@ def test_recent_decisions_pairs_results_and_keeps_ten(tmp_path: Path) -> None:
         history.append(
             "decision",
             iteration=iteration,
-            value={"action": "shell", "reason": "inspect", "command": ["ls"], "notes": []},
+            value={"action": "shell", "reason": "inspect", "command": ["ls"]},
             usage={"input_tokens": 20},
         )
-        history.append("note_recorded", iteration=iteration, key="step", text="inspect")
         history.append(
             "shell_result",
             iteration=iteration,
@@ -66,7 +51,7 @@ def test_recent_decisions_pairs_results_and_keeps_ten(tmp_path: Path) -> None:
     assert [turn["iteration"] for turn in recent] == list(range(2, 12))
     assert recent[-1]["decision"] == {"action": "shell", "reason": "inspect", "command": ["ls"]}
     assert recent[-1]["result"] == {
-        "event_sequence": 36,
+        "event_sequence": 24,
         "status": "succeeded",
         "execution": {"stdout": "source file contents"},
     }
@@ -208,6 +193,8 @@ def test_runbook_contains_only_successful_recorded_changes(tmp_path: Path) -> No
     runbook = history.runbook(task)
 
     assert "https://example.invalid/repo.git @ " + "a" * 40 in runbook
+    assert 'git clone https://example.invalid/repo.git "$WORKSPACE"/repo' in runbook
+    assert 'git -C "$WORKSPACE"/repo checkout -q ' + "a" * 40 in runbook
     assert "./install.sh" in runbook
     assert "appctl status" not in runbook
     assert "INCOMPLETE" in runbook
@@ -267,17 +254,11 @@ def test_runbook_names_sensitive_stdin_without_storing_its_value(tmp_path: Path)
         evidence_events=[installed["sequence"], checked["sequence"]],
         verification_events=[checked["sequence"]],
     )
-    history.append(
-        "note_recorded",
-        key="invariant-ready",
-        text="Application is ready",
-        evidence_events=[checked["sequence"]],
-    )
     task = DeploymentTask.model_validate(
         {
             "task": {
                 "objective": "Deploy application",
-                "invariants": {"ready": "Application is ready"},
+                "check": ["curl", "-fsS", "http://localhost:8080/"],
             },
             "sources": {"repositories": ["repo"]},
             "environment": {"type": "shell"},
@@ -291,15 +272,9 @@ def test_runbook_names_sensitive_stdin_without_storing_its_value(tmp_path: Path)
     assert "${SECRET_ANSWER:?Provide INSTALL_ANSWER}" in runbook
     assert 'printf "%s\\n" "$SECRET_ANSWER" | ./install.sh' in runbook
     assert "HUMAN APPROVAL required for application" in runbook
+    assert "Final acceptance check" in runbook
+    assert "curl -fsS http://localhost:8080/" in runbook
     assert "INCOMPLETE" not in runbook
-
-    history.append(
-        "note_recorded",
-        key="invariant-ready",
-        text="Application is ready",
-        evidence_events=[installed["sequence"]],
-    )
-    assert "System invariant ready check changes state" in history.runbook(task)
 
     history.append(
         "component_recorded",
@@ -309,3 +284,157 @@ def test_runbook_names_sensitive_stdin_without_storing_its_value(tmp_path: Path)
         verification_events=[installed["sequence"]],
     )
     assert "application check changes state" in history.runbook(task)
+
+
+def test_runbook_command_normalizes_absolute_working_directory(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    workspace = run_dir / "workspace"
+    workspace.mkdir(parents=True)
+    event = {
+        "command": ["./install.sh"],
+        "working_directory": str(workspace / "repo"),
+    }
+    command = _runbook_command(event, run_dir, stdin_name=None, inputs={})
+    assert command == '(cd "$WORKSPACE"/repo && ./install.sh)'
+
+    event_escaping = {
+        "command": ["./install.sh"],
+        "working_directory": "/etc",
+    }
+    assert _runbook_command(event_escaping, run_dir, stdin_name=None, inputs={}) is None
+
+
+def test_runbook_ignores_plan_edits_in_uncited_changes(tmp_path: Path) -> None:
+    history = RunHistory(tmp_path)
+    history.append(
+        "sources_acquired",
+        sources={
+            "sources": [
+                {
+                    "id": "repo",
+                    "location": "https://example.invalid/repo.git",
+                    "resolved_revision": "a" * 40,
+                }
+            ]
+        },
+    )
+    history.append(
+        "shell_result",
+        command=["python3", "-c", "Path('plan.md').write_text('# plan')"],
+        working_directory="repo",
+        state_changing=True,
+        exit_code=0,
+    )
+    installed = history.append(
+        "shell_result",
+        command=["./install.sh"],
+        working_directory="repo",
+        state_changing=True,
+        exit_code=0,
+    )
+    history.append(
+        "shell_result",
+        command=["sed", "-i", "s/a/b/", "plan.md"],
+        working_directory="repo",
+        state_changing=True,
+        exit_code=0,
+    )
+    checked = history.append(
+        "shell_result",
+        command=["test", "-f", "ready"],
+        working_directory="repo",
+        state_changing=False,
+        exit_code=0,
+    )
+    history.append(
+        "component_recorded",
+        component="application",
+        deployed=True,
+        evidence_events=[installed["sequence"], checked["sequence"]],
+        verification_events=[checked["sequence"]],
+    )
+    task = DeploymentTask.model_validate(
+        {
+            "task": {
+                "objective": "Deploy application",
+            },
+            "sources": {"repositories": ["repo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    runbook = history.runbook(task)
+    assert "omits successful changes" not in runbook
+    assert "plan.md" not in runbook
+    assert "./install.sh" in runbook
+
+
+def test_runbook_ignores_rejected_stdin_keeps_source_name_and_guards_approval(
+    tmp_path: Path,
+) -> None:
+    history = RunHistory(tmp_path)
+    history.append(
+        "sources_acquired",
+        sources={
+            "sources": [
+                {
+                    "id": "unwired-secret",
+                    "location": "unwired-secret",
+                    "content_hash": "abc123",
+                }
+            ]
+        },
+    )
+    # Rejected stdin_input from an attempted plan.md write must not leak into runbook.sh.
+    history.append(
+        "decision",
+        iteration=1,
+        value={"action": "shell", "reason": "bad plan write", "stdin_input": "ChecklistText"},
+    )
+    history.append(
+        "shell_result",
+        iteration=1,
+        command=["cat"],
+        working_directory="unwired-secret",
+        state_changing=True,
+        exit_code=None,
+        result={"status": "needs_revision"},
+    )
+    history.append("decision", iteration=2, value={"action": "shell", "reason": "install"})
+    installed = history.append(
+        "shell_result",
+        iteration=2,
+        command=["./install.sh"],
+        working_directory="unwired-secret",
+        state_changing=True,
+        exit_code=0,
+        result={"policy": "high_risk_approval: host"},
+    )
+    checked = history.append(
+        "shell_result",
+        iteration=3,
+        command=["test", "-f", "ready"],
+        working_directory="unwired-secret",
+        state_changing=False,
+        exit_code=0,
+    )
+    history.append(
+        "component_recorded",
+        component="app",
+        deployed=True,
+        evidence_events=[installed["sequence"], checked["sequence"]],
+        verification_events=[checked["sequence"]],
+    )
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy unwired-secret"},
+            "sources": {"repositories": ["unwired-secret"]},
+            "environment": {"type": "shell"},
+        }
+    )
+
+    runbook = history.runbook(task)
+    assert "ChecklistText" not in runbook
+    assert "# Source unwired-secret: unwired-secret @ abc123" in runbook
+    assert 'if [ "${RUNBOOK_AUTO_APPROVE:-}" != "1" ]; then' in runbook
+
+

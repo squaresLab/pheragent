@@ -19,6 +19,16 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _redact(value):
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _redact(item) for key, item in value.items()}
+    return value
+
+
 def _preview_output(output: str, reference: str) -> str:
     if len(output) <= 1_200:
         return output
@@ -48,12 +58,24 @@ def _source_location(location: str) -> str:
     return location
 
 
+def _is_plan_command(event: dict) -> bool:
+    command = event.get("command") or []
+    return any("plan.md" in part for part in command)
+
+
 def _runbook_command(
     event: dict, run_dir: Path, stdin_name: str | None, inputs: dict[str, TaskInput]
 ) -> str | None:
     directory = event.get("working_directory") or "."
-    if Path(directory).is_absolute() or ".." in Path(directory).parts:
+    dir_path = Path(directory)
+    if dir_path.is_absolute():
+        try:
+            dir_path = dir_path.resolve().relative_to((run_dir / "workspace").resolve())
+        except ValueError:
+            return None
+    if ".." in dir_path.parts:
         return None
+    directory = str(dir_path)
     command = event.get("command") or []
     if not command or any(str(run_dir) in part or "[REDACTED]" in part for part in command):
         return None
@@ -79,13 +101,14 @@ class RunHistory:
     def append(self, event: str, **data) -> dict:
         self._sequence += 1
         record = {"sequence": self._sequence, "time": _now(), "event": event, **data}
-        encoded = redact_secrets(json.dumps(record, ensure_ascii=False, default=str))
+        encoded = redact_secrets(json.dumps(_redact(record), ensure_ascii=False, default=str))
+        safe_record = json.loads(encoded)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(encoded + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        record_event(event, data)
-        return record
+        record_event(event, {key: value for key, value in safe_record.items() if key != "event"})
+        return safe_record
 
     def events(self) -> list[dict]:
         return list(self._events())
@@ -102,7 +125,7 @@ class RunHistory:
                     "decision": {
                         key: value
                         for key, value in event["value"].items()
-                        if key != "notes" and value is not None and value != []
+                        if key not in {"notes", "plan_update"} and value is not None and value != []
                     },
                     "result": {"status": "not_recorded"},
                 }
@@ -147,22 +170,12 @@ class RunHistory:
                 total[key] = total.get(key, 0) + value
         return total
 
-    def notes(self) -> dict[str, dict]:
-        latest: dict[str, dict] = {}
+    def latest_plan(self) -> str:
+        plan = ""
         for event in self._events():
-            if event["event"] == "note_recorded":
-                latest.pop(event["key"], None)
-                latest[event["key"]] = event
-        return latest
-
-    def note_index(self) -> dict[str, str]:
-        return {key: note["text"][:120] for key, note in list(self.notes().items())[-40:]}
-
-    def render_notes(self) -> str:
-        lines = ["# Run notes", ""]
-        for note in self.notes().values():
-            lines.extend([f"## {note['key']}", "", note["text"], ""])
-        return "\n".join(lines)
+            if event["event"] == "plan_updated":
+                plan = event["content"]
+        return plan
 
     def runbook(self, task: DeploymentTask) -> str:
         events = self.events()
@@ -175,7 +188,6 @@ class RunHistory:
             if event["event"] == "decision" and "iteration" in event
         }
         inputs = task.inputs
-        notes = self.notes()
         gaps: list[str] = []
         lines = [
             "#!/bin/sh",
@@ -185,6 +197,7 @@ class RunHistory:
             "# Candidate runbook: replay on a clean target before relying on it.",
             "",
             "# Prerequisites",
+            'mkdir -p "$WORKSPACE"',
             "# Provide a clean target and the pinned sources under WORKSPACE.",
         ]
         if task.environment.type == "kubernetes":
@@ -201,30 +214,122 @@ class RunHistory:
         if not source_event:
             gaps.append("No pinned source manifest was recorded")
         for source in source_event["sources"]["sources"] if source_event else []:
-            revision = source.get("resolved_revision") or source["content_hash"]
-            path = f'"$WORKSPACE"/{shlex.quote(source["id"])}'
-            lines.extend(
-                _comment(
-                    f"Source {source['id']}: {_source_location(source['location'])} @ {revision}"
+            source_id = source["id"]
+            location = _source_location(source["location"])
+            revision = source.get("resolved_revision") or source.get("content_hash")
+            path = f'"$WORKSPACE"/{shlex.quote(source_id)}'
+            lines.append(f"# Source {source_id}: {location} @ {revision}")
+            is_git = source.get("kind") == "git" or bool(source.get("resolved_revision"))
+            if is_git and source.get("resolved_revision"):
+                git_revision = shlex.quote(source["resolved_revision"])
+                lines.extend(
+                    [
+                        f'if [ ! -d {path}/.git ]; then',
+                        f'  git clone {shlex.quote(location)} {path}',
+                        "fi",
+                        f"git -C {path} checkout -q {git_revision}",
+                        f'test "$(git -C {path} rev-parse HEAD)" = {git_revision}',
+                    ]
                 )
-            )
-            lines.append(f"test -e {path}")
-            if source.get("resolved_revision"):
-                lines.append(
-                    f'test "$(git -C {path} rev-parse HEAD)" = '
-                    f"{shlex.quote(source['resolved_revision'])}"
-                )
+            else:
+                lines.append(f"test -e {path}")
         prompts = {
             item["name"]: item["prompt"]
             for event in events
             if event["event"] == "decision" and event["value"].get("action") == "ask"
             for item in event["value"].get("required_inputs", [])
         }
-        used_stdin = {
-            decision["stdin_input"]
-            for decision in decisions.values()
-            if decision.get("stdin_input")
-        }
+        used_stdin: set[str] = set()
+        body: list[str] = ["", "# Deployment and component checks"]
+
+        def add_command(sequence: int, label: str) -> None:
+            event = shell_events.get(sequence)
+            if not event or event.get("exit_code") != 0:
+                gaps.append(f"{label} has no successful command at event {sequence}")
+                return
+            stdin_name = decisions.get(event.get("iteration"), {}).get("stdin_input")
+            command = _runbook_command(event, self.path.parent, stdin_name, inputs)
+            if command is None:
+                gaps.append(f"{label} command at event {sequence} is not portable")
+            else:
+                if stdin_name:
+                    used_stdin.add(stdin_name)
+                if event.get("result", {}).get("policy", "").startswith("high_risk_approval"):
+                    body.extend(
+                        [
+                            *_comment(f"HUMAN APPROVAL required for {label} (event {sequence})"),
+                            'if [ "${RUNBOOK_AUTO_APPROVE:-}" != "1" ]; then',
+                            "  printf 'Type approve to continue: ' >&2",
+                            "  IFS= read -r RUNBOOK_APPROVAL </dev/tty || exit 1",
+                            '  test "$RUNBOOK_APPROVAL" = approve',
+                            "fi",
+                        ]
+                    )
+                body.append(command)
+
+        components: dict[str, dict] = {}
+        for event in events:
+            if event["event"] == "component_recorded":
+                components.pop(event["component"], None)
+                components[event["component"]] = event
+        emitted_actions: set[int] = set()
+        previous_record = 0
+        for component in components.values():
+            body.extend(["", *_comment(f"Component: {component['component']}")])
+            if not component["deployed"]:
+                reason = component.get("human_action") or component.get("reason", "")
+                body.extend(_comment(f"Not deployed: {reason}"))
+                previous_record = component["sequence"]
+                continue
+            evidence = set(component.get("evidence_events", []))
+            uncited = [
+                event["sequence"]
+                for event in shell_events.values()
+                if previous_record < event["sequence"] < component["sequence"]
+                and event.get("exit_code") == 0
+                and event.get("state_changing")
+                and event["sequence"] not in evidence
+                and not _is_plan_command(event)
+            ]
+            if uncited:
+                gaps.append(f"{component['component']} omits successful changes {uncited}")
+            checks = set(component.get("verification_events", []))
+            actions = sorted(evidence - checks)
+            if not checks <= evidence:
+                gaps.append(f"{component['component']} has verification outside its evidence")
+            if actions and checks and min(checks) <= max(actions):
+                gaps.append(f"{component['component']} check predates its last action")
+            for sequence in actions:
+                event = shell_events.get(sequence)
+                if not event or event.get("exit_code") != 0:
+                    gaps.append(f"{component['component']} has invalid action event {sequence}")
+                    continue
+                if (
+                    not event.get("state_changing")
+                    or sequence in emitted_actions
+                    or _is_plan_command(event)
+                ):
+                    continue
+                emitted_actions.add(sequence)
+                body.extend(
+                    _comment(
+                        decisions.get(event.get("iteration"), {}).get(
+                            "reason", "Apply recorded change"
+                        )
+                    )
+                )
+                add_command(sequence, component["component"])
+            if not checks:
+                gaps.append(f"{component['component']} has no recorded component check")
+            for sequence in sorted(checks):
+                if _is_plan_command(shell_events.get(sequence, {})):
+                    continue
+                body.extend(_comment(f"Verify {component['component']} (event {sequence})"))
+                if shell_events.get(sequence, {}).get("state_changing"):
+                    gaps.append(f"{component['component']} check changes state")
+                add_command(sequence, component["component"])
+            previous_record = component["sequence"]
+
         for name in sorted(set(inputs) | used_stdin):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
                 gaps.append(f"Input name cannot be used in a shell script: {name}")
@@ -253,112 +358,18 @@ class RunHistory:
                 lines.append(f': "${{{variable}:?Provide {name}}}"')
                 lines.append(f"export {variable}")
 
-        def add_command(sequence: int, label: str) -> None:
-            event = shell_events.get(sequence)
-            if not event or event.get("exit_code") != 0:
-                gaps.append(f"{label} has no successful command at event {sequence}")
-                return
-            stdin_name = decisions.get(event.get("iteration"), {}).get("stdin_input")
-            command = _runbook_command(event, self.path.parent, stdin_name, inputs)
-            if command is None:
-                gaps.append(f"{label} command at event {sequence} is not portable")
-            else:
-                if event.get("result", {}).get("policy", "").startswith("high_risk_approval"):
-                    lines.extend(
-                        [
-                            *_comment(f"HUMAN APPROVAL required for {label} (event {sequence})"),
-                            "printf 'Type approve to continue: ' >&2",
-                            "IFS= read -r RUNBOOK_APPROVAL </dev/tty || exit 1",
-                            'test "$RUNBOOK_APPROVAL" = approve',
-                        ]
-                    )
-                lines.append(command)
+        lines.extend(body)
 
-        for key, note in notes.items():
-            if key.startswith("prerequisite-"):
-                lines.extend(_comment(f"Required condition: {note['text']}"))
-                if not note["evidence_events"]:
-                    gaps.append(f"{key} has no recorded check")
-                for sequence in note["evidence_events"]:
-                    if shell_events.get(sequence, {}).get("state_changing"):
-                        gaps.append(f"{key} preflight check changes state")
-                    else:
-                        add_command(sequence, key)
-
-        lines.extend(["", "# Deployment and component checks"])
-        components: dict[str, dict] = {}
-        for event in events:
-            if event["event"] == "component_recorded":
-                components.pop(event["component"], None)
-                components[event["component"]] = event
-        emitted_actions: set[int] = set()
-        previous_record = 0
-        for component in components.values():
-            lines.extend(["", *_comment(f"Component: {component['component']}")])
-            if not component["deployed"]:
-                reason = component.get("human_action") or component.get("reason", "")
-                lines.extend(_comment(f"Not deployed: {reason}"))
-                previous_record = component["sequence"]
-                continue
-            evidence = set(component.get("evidence_events", []))
-            uncited = [
-                event["sequence"]
-                for event in shell_events.values()
-                if previous_record < event["sequence"] < component["sequence"]
-                and event.get("exit_code") == 0
-                and event.get("state_changing")
-                and event["sequence"] not in evidence
-            ]
-            if uncited:
-                gaps.append(f"{component['component']} omits successful changes {uncited}")
-            checks = set(component.get("verification_events", []))
-            actions = sorted(evidence - checks)
-            if not checks <= evidence:
-                gaps.append(f"{component['component']} has verification outside its evidence")
-            if actions and checks and min(checks) <= max(actions):
-                gaps.append(f"{component['component']} check predates its last action")
-            for sequence in actions:
-                event = shell_events.get(sequence)
-                if not event or event.get("exit_code") != 0:
-                    gaps.append(f"{component['component']} has invalid action event {sequence}")
-                    continue
-                if not event.get("state_changing") or sequence in emitted_actions:
-                    continue
-                emitted_actions.add(sequence)
-                lines.extend(
-                    _comment(
-                        decisions.get(event.get("iteration"), {}).get(
-                            "reason", "Apply recorded change"
-                        )
-                    )
-                )
-                add_command(sequence, component["component"])
-            if not checks:
-                gaps.append(f"{component['component']} has no recorded component check")
-            for sequence in sorted(checks):
-                lines.extend(_comment(f"Verify {component['component']} (event {sequence})"))
-                if shell_events.get(sequence, {}).get("state_changing"):
-                    gaps.append(f"{component['component']} check changes state")
-                add_command(sequence, component["component"])
-            previous_record = component["sequence"]
-
-        lines.extend(["", "# Post-deployment system checks"])
-        invariants = dict(task.task.invariants)
-        for key, note in notes.items():
-            if key.startswith("invariant-"):
-                invariants.setdefault(key.removeprefix("invariant-"), note["text"])
-        if not invariants:
-            gaps.append("No end-to-end system check was recorded")
-        for key, description in invariants.items():
-            lines.extend(_comment(f"System invariant {key}: {description}"))
-            note = notes.get(f"invariant-{key}")
-            if not note or not note["evidence_events"]:
-                gaps.append(f"System invariant {key} has no recorded check")
-                continue
-            for sequence in note["evidence_events"]:
-                if shell_events.get(sequence, {}).get("state_changing"):
-                    gaps.append(f"System invariant {key} check changes state")
-                add_command(sequence, f"system invariant {key}")
+        if task.task.check:
+            lines.extend(["", "# Final acceptance check"])
+            commands = (
+                [shlex.join(task.task.check)]
+                if len(task.task.check) > 1
+                and all(not any(ch.isspace() for ch in item) for item in task.task.check)
+                else task.task.check
+            )
+            for check_cmd in commands:
+                lines.append(f'(cd "$WORKSPACE" && {check_cmd})')
         if gaps:
             warning = [line for gap in gaps for line in _comment(f"INCOMPLETE: {gap}")]
             lines[4:4] = warning + ["exit 1  # Resolve runbook gaps before replaying changes."]

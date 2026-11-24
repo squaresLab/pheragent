@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -11,14 +12,14 @@ import pytest
 import yaml
 
 from pheragent.deployment.agent import run_deployment_agent
-from pheragent.deployment.llm import LLMClient
-from pheragent.deployment.runtime import _stream_command, classify_command
+from pheragent.deployment.llm import LLMClient, LLMError
+from pheragent.deployment.runtime import _stream_command, classify_command, execute_command
 from pheragent.deployment.sources import SourceWorkspace, _source_names
-from pheragent.deployment.task import Decision, DeploymentTask, RunNote
+from pheragent.deployment.task import Decision, DeploymentTask
 
 
 def _task(
-    path: Path, source: Path, *, max_cycles: int = 6, invariants: dict[str, str] | None = None
+    path: Path, source: Path, *, max_cycles: int = 6, check: list[str] | None = None
 ) -> None:
     if source.is_dir() and not (source / "README.md").exists():
         (source / "README.md").write_text("Deploy the sample application.\n")
@@ -27,7 +28,7 @@ def _task(
             {
                 "task": {
                     "objective": "Deploy the sample application",
-                    "invariants": invariants or {},
+                    **({"check": check} if check else {}),
                 },
                 "sources": {"repositories": [str(source)]},
                 "environment": {"type": "shell", "sandbox": True},
@@ -41,9 +42,28 @@ def _decision(action: str, reason: str, **values) -> Decision:
     return Decision.model_validate({"action": action, "reason": reason, **values})
 
 
+def test_plan_update_is_not_a_decision_field() -> None:
+    assert "plan_update" not in Decision.model_fields
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        _decision("finish", "done", plan_update="- [x] Deploy")
+
+
+def test_finish_decision_allows_undeployed_flags_without_record_fields() -> None:
+    decision = _decision("finish", "budget exhausted", deployed=False)
+    assert decision.action == "finish"
+    assert decision.deployed is False
+
+    with pytest.raises(ValueError, match="not deployed component requires human_action"):
+        _decision("record", "component blocked", component="app", deployed=False)
+
+    with pytest.raises(ValueError, match="deployed component requires evidence_events"):
+        _decision("record", "component deployed", component="app", deployed=True)
+
+
 def test_llm_client_retries_a_malformed_parsed_response(monkeypatch) -> None:
     expected = _decision("finish", "deployment complete")
     attempts = 0
+    recorded_attempts = []
 
     class ParsedResponse(SimpleNamespace):
         def model_dump(self):
@@ -67,12 +87,206 @@ def test_llm_client_retries_a_malformed_parsed_response(monkeypatch) -> None:
         "pheragent.deployment.llm._openai_client",
         lambda **_kwargs: SimpleNamespace(responses=Responses()),
     )
-    decision, usage = LLMClient().complete(Decision, instructions="decide", payload={})
+    decision, usage = LLMClient().complete(
+        Decision, instructions="decide", payload={}, on_attempt=recorded_attempts.append
+    )
 
     assert decision == expected
     assert attempts == 2
     assert usage["requests"] == 2
     assert usage["total_tokens"] == 5
+    assert [item["status"] for item in recorded_attempts] == ["failed", "succeeded"]
+    assert recorded_attempts[-1]["output"] == expected.model_dump_json() * 2
+
+
+def test_failed_model_call_is_recorded_with_its_input_and_usage(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    task = tmp_path / "task.yaml"
+    output = tmp_path / "run"
+    _task(task, source, max_cycles=1)
+
+    def fail(_payload, _iteration):
+        raise LLMError(
+            "invalid structured response",
+            status="invalid_response",
+            response='{"action":"finish","password":"private-value"}',
+            usage={"requests": 2, "input_tokens": 20},
+        )
+
+    report = run_deployment_agent(task, output, decide=fail)
+    events = [json.loads(line) for line in (output / "events.jsonl").read_text().splitlines()]
+
+    assert report["status"] == "FAILED"
+    assert report["usage"] == {"requests": 2, "input_tokens": 20}
+    request = next(event for event in events if event["event"] == "model_request")
+    assert request["payload"]["task"]["objective"] == "Deploy the sample application"
+    assert "You are a senior DevOps engineer" in request["instructions"]
+    error = next(event for event in events if event["event"] == "model_error")
+    assert error["response"] == '{"action":"finish","password":"[REDACTED]"}'
+
+
+def test_shell_can_edit_the_plan_and_the_change_is_recorded(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "install.sh").write_text("#!/bin/sh\ntouch ready\n")
+    (source / "install.sh").chmod(0o755)
+    task = tmp_path / "task.yaml"
+    output = tmp_path / "run"
+    _task(task, source, max_cycles=6)
+
+    plan = "# Deployment plan\n- [ ] Deploy sample\n- [ ] Verify sample\n"
+    deployed_plan = plan.replace("[ ] Deploy", "[x] Deploy")
+    verified_plan = deployed_plan.replace("[ ] Verify", "[x] Verify")
+
+    def decide(payload, iteration):
+        if iteration == 1:
+            return _decision(
+                "shell",
+                "start plan",
+                command=[
+                    "python3",
+                    "-c",
+                    (
+                        "from pathlib import Path; import sys; "
+                        "Path(sys.argv[1]).write_text(sys.argv[2])"
+                    ),
+                    payload["plan"]["path"],
+                    plan,
+                ],
+            ), {}
+        if iteration == 2:
+            assert payload["plan"]["content"] == plan
+            return _decision(
+                "shell", "deploy sample", command=["./install.sh"], working_directory="source"
+            ), {}
+        if iteration == 3:
+            assert payload["plan"]["content"] == plan
+            return _decision(
+                "shell",
+                "check off deployment",
+                command=[
+                    "sed",
+                    "-i",
+                    "s/\\[ \\] Deploy sample/[x] Deploy sample/",
+                    payload["plan"]["path"],
+                ],
+                working_directory="source",
+            ), {}
+        if iteration == 4:
+            assert payload["plan"]["content"] == deployed_plan
+            return _decision(
+                "shell",
+                "verify sample",
+                command=["test", "-f", "ready"],
+                working_directory="source",
+            ), {}
+        if iteration == 5:
+            assert payload["recent_history"][-1]["result"]["execution"]["exit_code"] == 0
+            return _decision(
+                "shell",
+                "check off verification",
+                command=[
+                    "sed",
+                    "-i",
+                    "s/\\[ \\] Verify sample/[x] Verify sample/",
+                    payload["plan"]["path"],
+                ],
+                working_directory="source",
+            ), {}
+        assert payload["plan"]["content"] == verified_plan
+        return _decision("finish", "plan updated"), {}
+
+    run_deployment_agent(task, output, execute=True, decide=decide)
+    events = [json.loads(line) for line in (output / "events.jsonl").read_text().splitlines()]
+    assert [
+        (event["source"], event["content"]) for event in events if event["event"] == "plan_updated"
+    ] == [
+        ("shell", plan),
+        ("shell", deployed_plan),
+        ("shell", verified_plan),
+    ]
+    assert [event["event"] for event in events].count("shell_result") == 5
+    assert (output / "plan.md").read_text() == verified_plan
+
+
+def test_approval_and_command_start_are_reported_before_execution(
+    tmp_path: Path, monkeypatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    source = workspace / "source"
+    source.mkdir(parents=True)
+    (source / "marker").touch()
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Remove the test marker"},
+            "sources": {"repositories": ["source"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda: "approve")
+    events = []
+
+    result = execute_command(
+        _decision("shell", "remove marker", command=["rm", "marker"], working_directory="source"),
+        task,
+        SourceWorkspace(()),
+        workspace,
+        enabled=True,
+        timeout=5,
+        log_path=tmp_path / "action.log",
+        on_event=lambda event, _data: events.append(event),
+    )
+
+    assert result["status"] == "succeeded"
+    assert not (source / "marker").exists()
+    assert events == [
+        "policy_decision",
+        "approval_requested",
+        "approval_answered",
+        "command_started",
+    ]
+
+
+def test_auto_approve_env_bypasses_interactive_prompt(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "workspace"
+    source = workspace / "source"
+    source.mkdir(parents=True)
+    (source / "marker").touch()
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Remove the test marker"},
+            "sources": {"repositories": ["source"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    monkeypatch.setenv("PHERAGENT_AUTO_APPROVE", "true")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr("builtins.input", lambda: (_ for _ in ()).throw(AssertionError("prompted")))
+    events = []
+
+    result = execute_command(
+        _decision("shell", "remove marker", command=["rm", "marker"], working_directory="source"),
+        task,
+        SourceWorkspace(()),
+        workspace,
+        enabled=True,
+        timeout=5,
+        log_path=tmp_path / "action.log",
+        on_event=lambda event, data: events.append((event, data)),
+    )
+
+    assert result["status"] == "succeeded"
+    assert not (source / "marker").exists()
+    assert [event for event, _data in events] == [
+        "policy_decision",
+        "approval_requested",
+        "approval_answered",
+        "command_started",
+    ]
+    answered = dict(events)["approval_answered"]
+    assert answered == {"approved": True, "command": ["rm", "marker"], "auto": True}
 
 
 def test_sources_use_repository_names_and_owners_only_for_clashes(tmp_path: Path) -> None:
@@ -130,6 +344,10 @@ def test_long_command_output_shows_omitted_part_and_keeps_full_log(tmp_path: Pat
     assert f"full output: {tmp_path / 'output.log'}" in result["stdout"]
     assert result["stdout"].endswith("TAIL\n")
     assert "x" * 200 in (tmp_path / "output.log").read_text()
+    assert (
+        result["output_sha256"]
+        == hashlib.sha256((tmp_path / "output.log").read_bytes()).hexdigest()
+    )
 
 
 def test_first_decision_can_read_a_large_source_file_in_preview(tmp_path: Path) -> None:
@@ -186,7 +404,7 @@ def test_agent_deploys_verifies_and_records_a_component(tmp_path: Path) -> None:
     (source / "install.sh").chmod(0o755)
     task = tmp_path / "task.yaml"
     output = tmp_path / "run"
-    _task(task, source, max_cycles=4, invariants={"ready-file": "Installed artifact exists"})
+    _task(task, source, max_cycles=4)
     evidence: list[int] = []
 
     def decide(payload, iteration):
@@ -194,25 +412,15 @@ def test_agent_deploys_verifies_and_records_a_component(tmp_path: Path) -> None:
             assert payload["task"]["objective"] == "Deploy the sample application"
             assert payload["task"]["sources"] == ["source"]
             assert "overview" not in payload
-            assert payload["current_step"].startswith("Inspect source guidance")
+            assert payload["plan"]["content"] == ""
             return _decision(
                 "shell",
                 "run the documented installer",
                 command=["./install.sh"],
                 working_directory="source",
-                notes=[
-                    RunNote(key="installer", text="Run source/install.sh"),
-                    RunNote(key="credential", text="password: do-not-log"),
-                    RunNote(key="current-step", text="Verify the sample installation"),
-                    RunNote(
-                        key="progress-summary", text="Installer ran; runtime not verified yet."
-                    ),
-                ],
             ), {"requests": 1}
         if iteration == 2:
-            assert payload["current_step"] == "Verify the sample installation"
-            assert payload["progress_summary"] == "Installer ran; runtime not verified yet."
-            assert "progress-summary" not in payload["run_notes"]["index"]
+            assert payload["plan"]["content"] == ""
             evidence.append(payload["recent_history"][-1]["result"]["event_sequence"])
             return _decision(
                 "shell",
@@ -226,21 +434,13 @@ def test_agent_deploys_verifies_and_records_a_component(tmp_path: Path) -> None:
             return _decision(
                 "record",
                 "the sample application is deployed",
-                component="sample application",
+                component="sample-application",
                 deployed=True,
                 evidence_events=evidence,
                 verification_events=[evidence[-1]],
-                notes=[
-                    RunNote(key="progress-summary", text="Sample installation verified."),
-                    RunNote(
-                        key="invariant-ready-file",
-                        text="Installed artifact exists",
-                        evidence_events=[evidence[-1]],
-                    ),
-                ],
             ), {"requests": 1}
         assert "Final request" in payload["finalization"]
-        assert payload["progress_summary"] == "Sample installation verified."
+        assert payload["plan"]["content"] == ""
         return _decision("finish", "all discovered outcomes are deployed"), {"requests": 1}
 
     report = run_deployment_agent(task, output, execute=True, decide=decide)
@@ -254,10 +454,9 @@ def test_agent_deploys_verifies_and_records_a_component(tmp_path: Path) -> None:
     assert "INCOMPLETE" not in (output / "runbook.sh").read_text()
     events = [json.loads(line) for line in (output / "events.jsonl").read_text().splitlines()]
     assert [event["event"] for event in events].count("overview_created") == 0
-    assert [event["event"] for event in events].count("note_recorded") == 6
-    assert "Run source/install.sh" in (output / "run_notes.md").read_text()
-    assert "do-not-log" not in (output / "events.jsonl").read_text()
-    assert "do-not-log" not in (output / "run_notes.md").read_text()
+    assert [event["event"] for event in events].count("plan_updated") == 0
+    assert (output / "plan.md").read_text() == ""
+    assert not (output / "run_notes.md").exists()
     assert not (output / "overview.md").exists()
 
 
@@ -268,7 +467,7 @@ def test_runbook_replays_a_recorded_repair_from_clean_sources(tmp_path: Path) ->
     (source / "install.sh").chmod(0o755)
     task = tmp_path / "task.yaml"
     output = tmp_path / "run"
-    _task(task, source, max_cycles=6, invariants={"ready": "The installed application is ready"})
+    _task(task, source, max_cycles=6)
     evidence: list[int] = []
 
     def decide(payload, iteration):
@@ -309,13 +508,6 @@ def test_runbook_replays_a_recorded_repair_from_clean_sources(tmp_path: Path) ->
                 deployed=True,
                 evidence_events=evidence,
                 verification_events=[evidence[-1]],
-                notes=[
-                    RunNote(
-                        key="invariant-ready",
-                        text="The installed application is ready",
-                        evidence_events=[evidence[-1]],
-                    )
-                ],
             ), {}
         return _decision("finish", "deployment complete"), {}
 
@@ -335,7 +527,7 @@ def test_runbook_replays_a_recorded_repair_from_clean_sources(tmp_path: Path) ->
     assert (replay / "workspace/source/ready").is_file()
 
 
-def test_agent_resumes_from_notes_and_recent_history(tmp_path: Path) -> None:
+def test_agent_resumes_from_plan_and_recent_history(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "install.sh").write_text("#!/bin/sh\ntouch ready\n")
@@ -351,29 +543,36 @@ def test_agent_resumes_from_notes_and_recent_history(tmp_path: Path) -> None:
         decide=lambda _payload, _iteration: (
             _decision(
                 "shell",
-                "install sample",
-                command=["./install.sh"],
-                working_directory="source",
-                notes=[
-                    RunNote(key="install-route", text="Use source/install.sh"),
-                    RunNote(key="current-step", text="Verify sample"),
-                    RunNote(key="progress-summary", text="Installer ran; verification remains."),
+                "write plan",
+                command=[
+                    "python3",
+                    "-c",
+                    (
+                        "from pathlib import Path; import sys; "
+                        "Path(sys.argv[1]).write_text("
+                        "'# Deploy sample\\n- [ ] Verify sample after source/install.sh\\n')"
+                    ),
+                    _payload["plan"]["path"],
                 ],
+                working_directory="source",
             ),
             {},
         ),
     )
     assert first["status"] == "BUDGET_EXHAUSTED"
+    (output / "plan.md").write_text("unrecorded edit")
 
-    _task(task, source, max_cycles=4)
+    _task(task, source, max_cycles=5)
     evidence: list[int] = []
 
     def resume(payload, iteration):
-        assert payload["current_step"] == "Verify sample"
-        assert payload["progress_summary"] == "Installer ran; verification remains."
-        assert payload["run_notes"]["index"] == {"install-route": "Use source/install.sh"}
+        assert "Verify sample" in payload["plan"]["content"]
         if iteration == 2:
             assert "latest_feedback" not in payload
+            return _decision(
+                "shell", "install sample", command=["./install.sh"], working_directory="source"
+            ), {}
+        if iteration == 3:
             evidence.append(payload["recent_history"][-1]["result"]["event_sequence"])
             return _decision(
                 "shell",
@@ -381,7 +580,7 @@ def test_agent_resumes_from_notes_and_recent_history(tmp_path: Path) -> None:
                 command=["test", "-f", "ready"],
                 working_directory="source",
             ), {}
-        if iteration == 3:
+        if iteration == 4:
             evidence.append(payload["recent_history"][-1]["result"]["event_sequence"])
             return _decision(
                 "record",
@@ -395,7 +594,7 @@ def test_agent_resumes_from_notes_and_recent_history(tmp_path: Path) -> None:
     report = run_deployment_agent(task, output, execute=True, resume=True, decide=resume)
 
     assert report["status"] == "SUCCESS"
-    assert report["cycles"] == 4
+    assert report["cycles"] == 5
     assert len((output / "events.jsonl").read_text().splitlines()) > 1
 
 
@@ -504,6 +703,23 @@ def test_only_boundary_crossing_commands_need_approval() -> None:
         "high_risk_approval"
     )
 
+
+def test_read_only_supports_curl_sed_and_predicates() -> None:
+    from pheragent.deployment.runtime import _read_only
+
+    assert _read_only(["curl", "-fsS", "http://localhost:8080/"]) is True
+    assert _read_only(["curl", "-I", "http://localhost:8080/"]) is True
+    assert _read_only(["curl", "-X", "POST", "http://localhost:8080/"]) is False
+    assert _read_only(["curl", "-d", "payload", "http://localhost:8080/"]) is False
+    assert _read_only(["sed", "-n", "1,120p", "README.md", "compose.yaml"]) is True
+    assert _read_only(["sed", "-i", "s/a/b/", "README.md"]) is False
+    assert (
+        _read_only(
+            ["sh", "-c", 'test "$(docker inspect -f {{.State.Health.Status}} db)" = healthy']
+        )
+        is True
+    )
+
     kubernetes = DeploymentTask.model_validate(
         {
             "task": {"objective": "Deploy a system"},
@@ -513,3 +729,81 @@ def test_only_boundary_crossing_commands_need_approval() -> None:
         }
     )
     assert classify_command(["./install.sh"], kubernetes).startswith("high_risk_approval")
+
+
+def test_prompt_blocks_are_self_contained_without_cross_references() -> None:
+    from pheragent.deployment.agent import _BASE_INSTRUCTIONS
+    from pheragent.deployment.components import (
+        BudgetComponent,
+        PlanComponent,
+        RecentHistoryComponent,
+        build_instructions,
+        default_components,
+    )
+
+    base = _BASE_INSTRUCTIONS.lower()
+    assert "plan.md" not in base
+    assert "recent history" not in base
+    assert "finalization" not in base
+    assert "last two requests" not in base
+
+    plan_text = PlanComponent().instructions().lower()
+    assert "recent history" not in plan_text
+    assert "finalization" not in plan_text
+
+    history_text = RecentHistoryComponent(limit=10).instructions().lower()
+    assert "plan.md" not in history_text
+    assert "finalization" not in history_text
+
+    budget_text = BudgetComponent().instructions().lower()
+    assert "plan.md" not in budget_text
+    assert "recent history" not in budget_text
+
+    full = build_instructions(_BASE_INSTRUCTIONS, default_components())
+    assert "plan.md" in full
+    assert "Recent history" in full
+    assert "Budget finalization" in full
+
+
+def test_agent_runs_cleanly_with_ablated_components(tmp_path: Path) -> None:
+    from pheragent.deployment.components import BudgetComponent, RecentHistoryComponent
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "install.sh").write_text("#!/bin/sh\ntouch ready\n", encoding="utf-8")
+    (source / "install.sh").chmod(0o755)
+    task = tmp_path / "task.yaml"
+    _task(task, source, max_cycles=4)
+    output = tmp_path / "run-no-plan"
+
+    seen_payloads: list[dict] = []
+
+    def decide(payload: dict, iteration: int):
+        seen_payloads.append(payload)
+        if iteration == 1:
+            return _decision(
+                "shell", "install", command=["./install.sh"], working_directory="source"
+            ), {}
+        return _decision("finish", "done"), {}
+
+    # Ablate PlanComponent and RepeatGuardComponent; keep only RecentHistory(0) and Budget.
+    report = run_deployment_agent(
+        task,
+        output,
+        execute=True,
+        decide=decide,
+        harness_components=(RecentHistoryComponent(limit=0), BudgetComponent()),
+    )
+
+    assert report["harness"] == ["recent_history:0", "budget"]
+    assert "plan" not in report
+    assert not (output / "plan.md").exists()
+    assert "plan" not in seen_payloads[0]
+    assert "recent_history" not in seen_payloads[0]
+    assert "remaining_budget" in seen_payloads[0]
+
+    events = [json.loads(line) for line in (output / "events.jsonl").read_text().splitlines()]
+    req = next(event for event in events if event["event"] == "model_request")
+    assert "plan.md" not in req["instructions"]
+    assert "Recent history" not in req["instructions"]
+    assert "Budget finalization" in req["instructions"]

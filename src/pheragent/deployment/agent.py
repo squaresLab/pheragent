@@ -2,31 +2,31 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
+from .components import HarnessComponent, TurnContext, build_instructions, default_components
 from .history import RunHistory
 from .interaction import input_state, input_value, missing_inputs, prompt_for_inputs
-from .llm import LLMClient
+from .llm import LLMClient, LLMError
 from .redaction import redact_secrets
 from .runtime import execute_command
 from .serialization import load_yaml, write_json, write_yaml
 from .sources import DeploymentSources
 from .task import Decision, DeploymentTask
 
-_INSTRUCTIONS = """You are a senior DevOps engineer progressively deploying a system.
+_BASE_INSTRUCTIONS = """You are a senior DevOps engineer progressively deploying a system.
 
-The task objective is authoritative. The context supplies source workspace paths, your current
-step, the latest progress summary, prior component records, note index, and recent decisions with
-their results. The recent history is a window, not the complete run record.
-Start by finding the repository's deployment entrypoints and observing the target. Choose one
-useful step at a time; revise your next step when source or runtime evidence changes the route.
-Do not mark an outcome complete until runtime evidence verifies it.
+The task objective is authoritative. The context supplies source workspace paths and prior
+component records. Start by finding deployment entrypoints and observing the target.
 
-Make one decision per turn:
+Make one decision per turn.
+CRITICAL: Output exactly ONE single JSON object representing your immediate next decision.
+Do NOT output multiple JSON objects, a list of decisions, or future steps. Wait for the
+execution result before making the next decision.
 - shell: run one ordinary argv command such as ls, find, rg, wc, sed, git, docker, kubectl,
   helm, terraform, ansible, make, or a repository script. Commands are argv, not shell pipelines.
 - ask: request one atomic external value. Use a stable input name and mark secrets sensitive.
@@ -35,9 +35,9 @@ Make one decision per turn:
   Put actual post-install checks in verification_events and include them in evidence_events.
   A not-deployed record must state the exact human action needed. A record is a checkpoint,
   not a final report. Immediately after runtime evidence verifies or rules out an outcome, record
-  it before more investigation. Preserve relevant event sequence numbers in notes until recorded.
-- finish: use after no safe, independent deployment work remains, or during budget finalization
-  after the current outcome has been recorded.
+  it before more investigation. Cite relevant shell event sequence numbers.
+- finish: use after no safe, independent deployment work remains and the current outcome has
+  been recorded.
 
 Source inspection: use normal file commands. Locate root guidance and follow relevant links.
 Use ["wc", "-l", "file"] to learn a file's length and ["sed", "-n", "1,120p", "file"]
@@ -47,18 +47,6 @@ read what is missing before deciding that information is absent. Prefer complete
 files when practical, but do not reread unchanged sections without a new question. Original
 sources remain untouched; commands run in a per-run workspace. working_directory is an ordinary
 path inside it, such as repo-name/deploy, and defaults to the workspace root.
-
-Notes: use short, stable facts worth reusing, such as selected endpoints, commands, and diagnosed
-repairs. Give each note a stable key and replace obsolete facts under that key. Update the
-current-step note when your focus changes. After a meaningful milestone or change of course,
-update the progress-summary note with verified state, remaining work, and essential references.
-Choose those milestones yourself. Do not save raw output, private reasoning, or secrets. The
-context includes the current step and latest summary; read run_notes.md only for other relevant
-notes. Each note version remains in the event log.
-Record source-supported prerequisites as prerequisite-* notes, citing a successful check when
-available. Use task invariants to guide actions independently of the installation route. Record
-route-independent system outcomes as invariant-* notes and cite successful end-to-end checks.
-Check task invariants before finishing; never claim an untested one passed.
 
 Verification must use executable checks whose success directly proves the required runtime
 condition. A command that only lists or reports state is not proof merely because it exits zero;
@@ -76,19 +64,14 @@ the smallest source-defined rebuild, reconfiguration, or redeployment.
 A failed command is feedback. Diagnose it in the next turn, change the state or approach, and
 continue. Once evidence establishes the root cause, stop investigating and attempt the smallest
 safe source-supported repair. Make another observation only when one unresolved question could
-change the next action. Before recording an outcome as not deployed, check notes for an
-analogous successful repair, check the sources for a local build, configuration, or deployment
-action, and attempt it when safe. Work is blocked only after an actual policy denial, missing
-required input, failed repair, or confirmed absence of a source-supported action. A local build
-using a repository-declared artifact name is not an external version-policy change. If one
-component cannot progress, record it as not deployed and continue independent work. Do not stop
-merely because one component is blocked. Unknown commands are permitted; destructive, host,
-cloud, target, namespace, secret, and public-boundary changes may require human approval.
-
-The last two requests are reserved for finalization. With two requests left, do not run another
-shell command: record the current verified or not-deployed outcome. On the final request, finish
-if that outcome is recorded; otherwise record it so the generated report preserves the result.
-"""
+change the next action. Before recording an outcome as not deployed, check for an analogous
+successful repair, then check sources for a local build, configuration, or deployment action,
+and attempt it when safe. Work is blocked only after an actual policy denial, missing required
+input, failed repair, or confirmed absence of a source-supported action. A local build using a
+repository-declared artifact name is not an external version-policy change. If one component
+cannot progress, record it as not deployed and continue independent work. Do not stop merely
+because one component is blocked. Unknown commands are permitted; destructive, host, cloud,
+target, namespace, secret, and public-boundary changes may require human approval."""
 
 
 def _restored_state(history: RunHistory) -> tuple[dict, dict, int]:
@@ -122,28 +105,6 @@ def _successful_shell_events(history: RunHistory, sequences: list[int]) -> bool:
     return bool(sequences) and set(sequences) <= successful
 
 
-def _repeat_key(decision: Decision, result: dict) -> str:
-    execution = result.get("execution", {})
-    value = [
-        decision.command,
-        decision.working_directory,
-        result.get("status"),
-        execution.get("exit_code"),
-        execution.get("stdout"),
-        execution.get("stderr"),
-    ]
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-
-
-def _repeat_counts(history: RunHistory) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for event in history.events():
-        if event["event"] == "shell_result" and event.get("repeat_key"):
-            key = event["repeat_key"]
-            counts[key] = counts.get(key, 0) + 1
-    return counts
-
-
 def _component_report(components: dict[str, dict]) -> list[dict]:
     return [components[name] for name in sorted(components)]
 
@@ -165,6 +126,7 @@ def run_deployment_agent(
     execute: bool = False,
     resume: bool = False,
     decide=None,
+    harness_components: Sequence[HarnessComponent] | None = None,
 ) -> dict:
     started = time.monotonic()
     task_path = task_path.resolve()
@@ -182,23 +144,41 @@ def run_deployment_agent(
         task.inputs = {**previous.inputs, **task.inputs}
     else:
         output.mkdir(parents=True, exist_ok=False)
-    write_json(output / "task.json", task)
 
-    acquired = DeploymentSources.acquire(
-        task,
-        base=task_path.parent,
-        cache_dir=output.parent / ".source-cache",
-        workspace=output / "workspace",
+    active_components = (
+        tuple(harness_components) if harness_components is not None else default_components()
     )
-    write_json(output / "sources.json", acquired.manifest)
+    harness_names = [component.name for component in active_components]
+    instructions = build_instructions(_BASE_INSTRUCTIONS, active_components)
+
+    write_json(output / "task.json", task)
     history = RunHistory(output)
+    history.append(
+        "run_resumed" if resume else "run_started",
+        model=model,
+        execute=execute,
+        harness=harness_names,
+    )
+    for component in active_components:
+        component.on_start(output, history)
+
+    history.append("source_acquisition_started", sources=task.sources.model_dump(mode="json"))
+    try:
+        acquired = DeploymentSources.acquire(
+            task,
+            base=task_path.parent,
+            cache_dir=output.parent / ".source-cache",
+            workspace=output / "workspace",
+        )
+    except Exception as exc:
+        history.append("source_acquisition_failed", reason=str(exc))
+        raise
+    write_json(output / "sources.json", acquired.manifest)
     if not resume:
         history.append("sources_acquired", sources=acquired.manifest.model_dump(mode="json"))
     sources = acquired.tools
     client = LLMClient(model=model)
     components, latest_feedback, start_iteration = _restored_state(history)
-    (output / "run_notes.md").write_text(history.render_notes(), encoding="utf-8")
-    repeats = _repeat_counts(history)
     inputs = input_state(task, task_path.parent)
     status, reason = "BUDGET_EXHAUSTED", "request budget exhausted"
     iteration = start_iteration
@@ -211,87 +191,80 @@ def run_deployment_agent(
             break
         task_context = {
             "objective": task.task.objective,
-            "invariants": task.task.invariants,
             "target": task.environment.model_dump(exclude={"kubeconfig"}),
             "constraints": task.constraints.model_dump(),
             "available_inputs": inputs,
             "sources": list(sources.sources),
             "workspace": str(output / "workspace"),
+            **({"check": task.task.check} if task.task.check else {}),
         }
         requests_left = task.budgets.max_cycles - iteration + 1
-        notes = history.notes()
-        note_index = history.note_index()
-        note_index.pop("current-step", None)
-        note_index.pop("progress-summary", None)
-        payload = {
+        ctx = TurnContext(
+            output=output,
+            history=history,
+            iteration=iteration,
+            requests_left=requests_left,
+            remaining_seconds=remaining_seconds,
+        )
+        payload: dict = {
             "task": task_context,
-            "current_step": notes.get("current-step", {}).get(
-                "text", "Inspect source guidance and the target to choose the next step."
-            ),
-            "progress_summary": notes.get("progress-summary", {}).get("text", ""),
             "recorded_components": {
                 name: component["deployed"] for name, component in components.items()
             },
-            "run_notes": {
-                "path": str(output / "run_notes.md"),
-                "index": note_index,
-            },
-            "recent_history": history.recent_decisions(),
-            "remaining_budget": {
-                "requests": requests_left,
-                "seconds": int(remaining_seconds),
-            },
         }
-        if requests_left == 2:
-            payload["finalization"] = (
-                "Record the current outcome now. Do not run another shell command."
-            )
-        elif requests_left == 1:
-            payload["finalization"] = (
-                "Final request: finish if the current outcome is recorded; otherwise record it. "
-                "Do not run another shell command."
-            )
+        for component in active_components:
+            component.before_turn(ctx, payload)
+
+        history.append(
+            "model_request",
+            iteration=iteration,
+            model=model,
+            instructions=instructions,
+            payload=payload,
+        )
         try:
             decision, call_usage = (
                 decide(payload, iteration)
                 if decide
-                else client.complete(Decision, instructions=_INSTRUCTIONS, payload=payload)
+                else client.complete(
+                    Decision,
+                    instructions=instructions,
+                    payload=payload,
+                    on_attempt=lambda attempt, _iteration=iteration: history.append(
+                        "model_attempt",
+                        iteration=_iteration,
+                        **{key: value for key, value in attempt.items() if key != "usage"},
+                        token_usage=attempt.get("usage", {}),
+                    ),
+                )
             )
         except Exception as exc:
+            history.append(
+                "model_error",
+                iteration=iteration,
+                reason=str(exc),
+                response=getattr(exc, "response", ""),
+                usage=exc.usage if isinstance(exc, LLMError) else {},
+            )
             status, reason = "FAILED", f"decision failed: {exc}"
             break
-        for note in decision.notes:
-            note.text = redact_secrets(note.text)
-        print(f"agent: {decision.action}: {decision.reason}", flush=True)
+        print(f"agent: {decision.action}: {redact_secrets(decision.reason)}", flush=True)
         history.append(
             "decision",
             iteration=iteration,
             value=decision.model_dump(),
             usage=call_usage,
         )
-        current_notes = history.notes()
-        for note in decision.notes:
-            previous = current_notes.get(note.key)
-            if previous and (previous["text"], previous["evidence_events"]) == (
-                note.text,
-                note.evidence_events,
-            ):
-                continue
-            history.append(
-                "note_recorded",
-                iteration=iteration,
-                key=note.key,
-                text=note.text,
-                evidence_events=note.evidence_events,
-            )
-        if decision.notes:
-            (output / "run_notes.md").write_text(history.render_notes(), encoding="utf-8")
-
         if decision.action == "finish":
             status, reason = _finished_status(components), decision.reason
             break
 
         if decision.action == "ask":
+            history.append(
+                "input_requested",
+                iteration=iteration,
+                inputs=[item.model_dump() for item in decision.required_inputs],
+            )
             state = {"inputs": inputs}
             provided = prompt_for_inputs(task, state, decision)
             inputs = state["inputs"]
@@ -358,6 +331,9 @@ def run_deployment_agent(
                 history.append("shell_result", iteration=iteration, result=latest_feedback)
                 continue
             stdin_value, stdin_sensitive = input_value(task, decision.stdin_input, task_path.parent)
+
+        for component in active_components:
+            component.before_shell(ctx)
         result = execute_command(
             decision,
             task,
@@ -368,26 +344,28 @@ def run_deployment_agent(
             stdin_value=stdin_value,
             stdin_sensitive=stdin_sensitive,
             log_path=output / "actions" / f"{iteration:04d}.log",
+            on_event=lambda event, data, _iteration=iteration: history.append(
+                event, iteration=_iteration, **data
+            ),
         )
-        repeat_key = _repeat_key(decision, result)
-        repeats[repeat_key] = repeats.get(repeat_key, 0) + 1
-        if repeats[repeat_key] >= 3:
-            result["repeat_limit"] = (
-                "This command produced the same result three times. Change the state or approach, "
-                "or record the affected component as not deployed and continue."
-            )
+        extra_fields: dict = {}
+        for component in active_components:
+            component.after_shell(ctx, decision, result, extra_fields)
+
         execution = result.get("execution", {})
         event = history.append(
             "shell_result",
             iteration=iteration,
             command=result.get("command", decision.command),
-            working_directory=decision.working_directory,
+            working_directory=result.get("working_directory", decision.working_directory),
             state_changing=result.get("state_changing", False),
             exit_code=execution.get("exit_code"),
-            repeat_key=repeat_key,
             result=result,
+            **extra_fields,
         )
         latest_feedback = {**result, "event_sequence": event["sequence"]}
+        for component in active_components:
+            component.after_shell_logged(ctx)
 
     workspace_diff = sources.workspace_diff(output / "workspace")
     if workspace_diff:
@@ -399,11 +377,13 @@ def run_deployment_agent(
         "duration_seconds": round(time.monotonic() - started, 2),
         "usage": history.usage(),
         "model": model,
+        "harness": harness_names,
         "components": _component_report(components),
-        "run_notes": "run_notes.md",
         "latest_feedback": latest_feedback,
         **({"workspace_diff": "workspace.diff"} if workspace_diff else {}),
     }
+    for component in active_components:
+        component.on_report(report)
     write_json(output / "final-report.json", report)
     history.append("stop", result=report)
     runbook = output / "runbook.sh"

@@ -30,3 +30,12 @@ def test_redaction_removes_jwt_like_values() -> None:
     token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.signaturevalue"
 
     assert redact_secrets(f"value={token}") == "value=[REDACTED JWT]"
+
+
+def test_redaction_removes_secret_values_in_json_model_output() -> None:
+    assert redact_secrets('{"password":"private-value","token":"${TOKEN_REFERENCE}"}') == (
+        '{"password":"[REDACTED]","token":"${TOKEN_REFERENCE}"}'
+    )
+    assert redact_secrets("https://user:password@example.org/repo.git") == (
+        "https://[REDACTED]@example.org/repo.git"
+    )

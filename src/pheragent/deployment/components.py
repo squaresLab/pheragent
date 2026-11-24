@@ -1,0 +1,247 @@
+"""Composable optional components for HerAgent's deployment loop."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from .history import RunHistory
+from .redaction import redact_secrets
+from .task import Decision
+
+_PLAN_INSTRUCTIONS = """Deployment checklist (plan.md):
+Before changing the target, use a shell action to write a short, ordered checklist in plan.md.
+Start with the steps supported by the deployment sources and refine them as you learn. Pair each
+component or aggregate deployment step with a separate verification step that checks its required
+components; include an end-to-end check when the task requires one. Use - [ ] and - [x]. Check off
+a deployment step only after its action succeeds, and a verification step only after runtime
+evidence passes; cite the relevant event number. Keep completed steps, add or revise unfinished
+steps when evidence changes the route, and leave blocked steps unchecked while pursuing other
+actionable work. The plan is a checklist, not a summary of current state or recent output. Edit
+it only with a shell action, using its path from the plan context. Keep secrets and raw output
+out of plan.md."""
+
+_HISTORY_INSTRUCTIONS = """Recent history:
+The context supplies a sliding window of recent decisions with their results. Recent history is
+a window, not the complete run record."""
+
+_BUDGET_INSTRUCTIONS = """Budget finalization:
+The last two requests are reserved for finalization. With two requests left, do not run another
+shell command: record the current verified or not-deployed outcome. On the final request, finish
+if that outcome is recorded; otherwise record it so the generated report preserves the result."""
+
+
+@dataclass(slots=True)
+class TurnContext:
+    output: Path
+    history: RunHistory
+    iteration: int
+    requests_left: int
+    remaining_seconds: float
+
+
+class HarnessComponent:
+    """Base class for an optional, self-contained deployment harness component."""
+
+    name: str = "component"
+
+    def instructions(self) -> str:
+        return ""
+
+    def on_start(self, output: Path, history: RunHistory) -> None:
+        return None
+
+    def before_turn(self, ctx: TurnContext, payload: dict) -> None:
+        return None
+
+    def before_shell(self, ctx: TurnContext) -> None:
+        return None
+
+    def after_shell(
+        self, ctx: TurnContext, decision: Decision, result: dict, event_fields: dict
+    ) -> None:
+        return None
+
+    def after_shell_logged(self, ctx: TurnContext) -> None:
+        return None
+
+    def on_report(self, report: dict) -> None:
+        return None
+
+
+class PlanComponent(HarnessComponent):
+    """Tracks an agent-edited markdown checklist in plan.md."""
+
+    name = "plan"
+
+    def __init__(self) -> None:
+        self._plan_before = ""
+
+    def instructions(self) -> str:
+        return _PLAN_INSTRUCTIONS
+
+    def on_start(self, output: Path, history: RunHistory) -> None:
+        path = output / "plan.md"
+        _plan_text(path)
+        path.write_text(history.latest_plan(), encoding="utf-8")
+
+    def before_turn(self, ctx: TurnContext, payload: dict) -> None:
+        path = ctx.output / "plan.md"
+        payload["plan"] = {"path": str(path), "content": _plan_text(path)}
+
+    def before_shell(self, ctx: TurnContext) -> None:
+        self._plan_before = _plan_text(ctx.output / "plan.md")
+
+    def after_shell_logged(self, ctx: TurnContext) -> None:
+        path = ctx.output / "plan.md"
+        plan_after = _plan_text(path)
+        if plan_after != self._plan_before:
+            _save_plan(
+                ctx.history,
+                path,
+                plan_after,
+                iteration=ctx.iteration,
+                previous=self._plan_before,
+            )
+
+    def on_report(self, report: dict) -> None:
+        report["plan"] = "plan.md"
+
+
+class RecentHistoryComponent(HarnessComponent):
+    """Supplies a sliding window of recent decision-result pairs."""
+
+    def __init__(self, limit: int = 10) -> None:
+        self.limit = limit
+        self.name = f"recent_history:{limit}"
+
+    def instructions(self) -> str:
+        return _HISTORY_INSTRUCTIONS if self.limit > 0 else ""
+
+    def before_turn(self, ctx: TurnContext, payload: dict) -> None:
+        if self.limit > 0:
+            payload["recent_history"] = ctx.history.recent_decisions(limit=self.limit)
+
+
+class RepeatGuardComponent(HarnessComponent):
+    """Warns the model when the exact same command and output repeat."""
+
+    def __init__(self, limit: int = 3) -> None:
+        self.limit = limit
+        self.name = f"repeat_guard:{limit}"
+        self._counts: dict[str, int] = {}
+
+    def on_start(self, output: Path, history: RunHistory) -> None:
+        self._counts = _repeat_counts(history)
+
+    def after_shell(
+        self, ctx: TurnContext, decision: Decision, result: dict, event_fields: dict
+    ) -> None:
+        key = _repeat_key(decision, result)
+        event_fields["repeat_key"] = key
+        self._counts[key] = self._counts.get(key, 0) + 1
+        if self._counts[key] >= self.limit:
+            result["repeat_limit"] = (
+                "This command produced the same result three times. Change the state or approach, "
+                "or record the affected component as not deployed and continue."
+            )
+
+
+class BudgetComponent(HarnessComponent):
+    """Exposes remaining request/time budget and finalization nudges."""
+
+    name = "budget"
+
+    def instructions(self) -> str:
+        return _BUDGET_INSTRUCTIONS
+
+    def before_turn(self, ctx: TurnContext, payload: dict) -> None:
+        payload["remaining_budget"] = {
+            "requests": ctx.requests_left,
+            "seconds": int(ctx.remaining_seconds),
+        }
+        if ctx.requests_left == 2:
+            payload["finalization"] = (
+                "Record the current outcome now. Do not run another shell command."
+            )
+        elif ctx.requests_left == 1:
+            payload["finalization"] = (
+                "Final request: finish if the current outcome is recorded; otherwise record it. "
+                "Do not run another shell command."
+            )
+
+
+def default_components() -> tuple[HarnessComponent, ...]:
+    """Return a fresh tuple of the default HerAgent harness components."""
+    return (
+        PlanComponent(),
+        RecentHistoryComponent(limit=10),
+        RepeatGuardComponent(limit=3),
+        BudgetComponent(),
+    )
+
+
+def resolve_components(specs: Sequence[str]) -> tuple[HarnessComponent, ...]:
+    """Build HarnessComponent instances from names like 'plan' or 'recent_history:10'."""
+    resolved: list[HarnessComponent] = []
+    for raw in specs:
+        name, _, arg = raw.strip().partition(":")
+        if name == "plan":
+            resolved.append(PlanComponent())
+        elif name == "recent_history":
+            resolved.append(RecentHistoryComponent(limit=int(arg) if arg else 10))
+        elif name == "repeat_guard":
+            resolved.append(RepeatGuardComponent(limit=int(arg) if arg else 3))
+        elif name == "budget":
+            resolved.append(BudgetComponent())
+        else:
+            raise ValueError(f"unknown harness component: {raw}")
+    return tuple(resolved)
+
+
+def build_instructions(base: str, components: Sequence[HarnessComponent]) -> str:
+    """Compose base instructions with each enabled component's self-contained block."""
+    blocks = [base.strip(), *(c.instructions().strip() for c in components)]
+    return "\n\n".join(block for block in blocks if block) + "\n"
+
+
+def _save_plan(
+    history: RunHistory, path: Path, content: str, *, iteration: int, previous: str
+) -> None:
+    if path.is_symlink():
+        raise ValueError("plan.md must be a regular file")
+    content = redact_secrets(content)
+    if content != previous:
+        history.append("plan_updated", iteration=iteration, source="shell", content=content)
+        path.write_text(content, encoding="utf-8")
+
+
+def _plan_text(path: Path) -> str:
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("plan.md must be a regular file")
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def _repeat_key(decision: Decision, result: dict) -> str:
+    execution = result.get("execution", {})
+    value = [
+        decision.command,
+        decision.working_directory,
+        result.get("status"),
+        execution.get("exit_code"),
+        execution.get("stdout"),
+        execution.get("stderr"),
+    ]
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _repeat_counts(history: RunHistory) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for event in history.events():
+        if event["event"] == "shell_result" and event.get("repeat_key"):
+            key = event["repeat_key"]
+            counts[key] = counts.get(key, 0) + 1
+    return counts
