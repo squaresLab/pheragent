@@ -1,39 +1,34 @@
-"""Reference-free evaluation of sealed HerAgent run artifacts."""
+"""Internal evaluation suite for HerAgent deployment runs."""
 
-from ._judge import PhaseOneJudgeConfig
-from .phase_one import (
-    EvaluationDimension,
-    LLMJudgeSummary,
-    MetricFinding,
-    MetricResult,
-    PhaseOneEvaluationInput,
-    PhaseOneEvaluationReport,
-    PhaseOneRunReport,
-    evaluate_completeness,
-    evaluate_consistency,
-    evaluate_deployability,
-    evaluate_phase_one,
-    evaluate_relevance,
-    evaluate_validity,
+from .metrics import (
+    AggregateMetrics,
+    RunComparison,
+    RunMetrics,
+    aggregate_runs,
+    compare_runs,
+    evaluate_run,
 )
-from .recovery import RecoveryEvaluationReport, RecoveryUsage, evaluate_recovery
+from .replay import CheckOutcome, ReplayOutcome, replay_runbook, verify_checks
+from .report import render_aggregate, render_comparison, render_summary, write_evaluation
+from .runner import EvalSuite, SuiteResult, SuiteTaskSpec, run_suite
 
 __all__ = [
-    "EvaluationDimension",
-    "MetricFinding",
-    "MetricResult",
-    "LLMJudgeSummary",
-    "PhaseOneJudgeConfig",
-    "PhaseOneEvaluationInput",
-    "PhaseOneEvaluationReport",
-    "PhaseOneRunReport",
-    "RecoveryEvaluationReport",
-    "RecoveryUsage",
-    "evaluate_completeness",
-    "evaluate_consistency",
-    "evaluate_deployability",
-    "evaluate_phase_one",
-    "evaluate_relevance",
-    "evaluate_recovery",
-    "evaluate_validity",
+    "AggregateMetrics",
+    "CheckOutcome",
+    "EvalSuite",
+    "ReplayOutcome",
+    "RunComparison",
+    "RunMetrics",
+    "SuiteResult",
+    "SuiteTaskSpec",
+    "aggregate_runs",
+    "compare_runs",
+    "evaluate_run",
+    "render_aggregate",
+    "render_comparison",
+    "render_summary",
+    "replay_runbook",
+    "run_suite",
+    "verify_checks",
+    "write_evaluation",
 ]

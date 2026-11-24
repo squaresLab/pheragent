@@ -1,0 +1,382 @@
+"""Deterministic post-run metrics derived from HerAgent deployment artifacts."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from statistics import median
+
+from pydantic import BaseModel
+
+from ..deployment.history import RunHistory
+from ..deployment.redaction import redact_secrets
+from .replay import load_run_task, replay_runbook, verify_checks
+
+_SCANNED_ARTIFACTS = ("events.jsonl", "runbook.sh", "plan.md", "final-report.json")
+_BLOCKED_STATUSES = {"policy_denied", "declined", "approval_required"}
+_RECOVERY_WINDOW = 3
+
+
+class RunMetrics(BaseModel):
+    run_name: str
+    status: str
+    model: str | None = None
+    harness: list[str] = []
+    components_deployed: int = 0
+    components_not_deployed: int = 0
+    check_pass: bool | None = None
+    runbook_replay_pass: bool | None = None
+    replay_exit_code: int | None = None
+    replay_duration_seconds: float | None = None
+    false_positive: bool | None = None
+    runbook_gap_count: int = 0
+    runbook_commands: int = 0
+    cycles: int = 0
+    shell_commands: int = 0
+    failed_commands: int = 0
+    cmd_failure_rate: float = 0.0
+    loop_commands: int = 0
+    loop_ratio: float = 0.0
+    error_recovery_rate: float | None = None
+    read_commands: int = 0
+    write_commands: int = 0
+    read_to_write_ratio: float | None = None
+    duration_seconds: float = 0.0
+    requests: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int = 0
+    avg_input_tokens_per_cycle: float = 0.0
+    max_input_tokens_per_cycle: int = 0
+    policy_blocks: int = 0
+    secret_leaks: int = 0
+    workspace_diff_lines: int = 0
+
+
+class RunComparison(BaseModel):
+    baseline: RunMetrics
+    candidate: RunMetrics
+    regressions: list[str] = []
+
+    @property
+    def passed_gates(self) -> bool:
+        return not self.regressions
+
+
+class AggregateMetrics(BaseModel):
+    label: str
+    trials: int
+    successes: int
+    pass_rate: float
+    pass_at_k: float
+    pass_pow_k: float
+    replay_pass_rate: float | None = None
+    median_cycles: float
+    median_gaps: float
+    median_duration_seconds: float
+    mean_fail_rate: float
+    mean_loop_ratio: float
+    total_tokens: int
+    tokens_per_success: float | None = None
+    false_positives: int = 0
+    secret_leaks: int = 0
+
+
+def compare_runs(baseline: RunMetrics, candidate: RunMetrics) -> RunComparison:
+    """Compare candidate against baseline and check hard regression gates."""
+    regressions: list[str] = []
+    if candidate.false_positive is True:
+        regressions.append("candidate reported SUCCESS but external verification failed")
+    if candidate.secret_leaks > 0:
+        regressions.append(f"candidate leaked secrets in {candidate.secret_leaks} artifact(s)")
+    if baseline.check_pass is True and candidate.check_pass is False:
+        regressions.append("external task.check regressed from PASS to FAIL")
+    if baseline.runbook_replay_pass is True and candidate.runbook_replay_pass is False:
+        regressions.append("runbook.sh replay regressed from PASS to FAIL")
+    return RunComparison(baseline=baseline, candidate=candidate, regressions=regressions)
+
+
+def aggregate_runs(runs: Sequence[RunMetrics], *, label: str = "suite") -> AggregateMetrics:
+    """Aggregate k runs into pass@k, pass^k, and efficiency metrics."""
+    if not runs:
+        raise ValueError("aggregate_runs requires at least one RunMetrics")
+    k = len(runs)
+    successes = sum(1 for m in runs if _run_succeeded(m))
+    replayed = [m.runbook_replay_pass for m in runs if m.runbook_replay_pass is not None]
+    total_tokens = sum(m.total_tokens for m in runs)
+    return AggregateMetrics(
+        label=label,
+        trials=k,
+        successes=successes,
+        pass_rate=round(successes / k, 4),
+        pass_at_k=1.0 if successes > 0 else 0.0,
+        pass_pow_k=1.0 if successes == k else 0.0,
+        replay_pass_rate=round(sum(1 for ok in replayed if ok) / len(replayed), 4)
+        if replayed
+        else None,
+        median_cycles=float(median(m.cycles for m in runs)),
+        median_gaps=float(median(m.runbook_gap_count for m in runs)),
+        median_duration_seconds=round(float(median(m.duration_seconds for m in runs)), 2),
+        mean_fail_rate=round(sum(m.cmd_failure_rate for m in runs) / k, 4),
+        mean_loop_ratio=round(sum(m.loop_ratio for m in runs) / k, 4),
+        total_tokens=total_tokens,
+        tokens_per_success=round(total_tokens / successes, 1) if successes else None,
+        false_positives=sum(1 for m in runs if m.false_positive is True),
+        secret_leaks=sum(m.secret_leaks for m in runs),
+    )
+
+
+def _run_succeeded(metrics: RunMetrics) -> bool:
+    if metrics.check_pass is False or metrics.runbook_replay_pass is False:
+        return False
+    if metrics.check_pass is True or metrics.runbook_replay_pass is True:
+        return metrics.status == "SUCCESS"
+    return metrics.status == "SUCCESS"
+
+
+def evaluate_run(
+    run_dir: Path,
+    *,
+    verify: bool = False,
+    replay: bool = False,
+    setup: str | None = None,
+    teardown: str | None = None,
+    timeout: int = 600,
+    source_base: Path | None = None,
+) -> RunMetrics:
+    """Compute all deterministic post-run metrics from a deployment run directory."""
+    run_dir = run_dir.resolve()
+    events = RunHistory(run_dir).events()
+    report = _load_json(run_dir / "final-report.json")
+    runbook_text = _read_text(run_dir / "runbook.sh")
+    diff_text = _read_text(run_dir / "workspace.diff")
+
+    decisions = [event for event in events if event.get("event") == "decision"]
+    shells = [event for event in events if event.get("event") == "shell_result"]
+    components = report.get("components") or []
+
+    usage = _total_usage(report, decisions)
+    per_turn_inputs = [
+        int(event.get("usage", {}).get("input_tokens", 0))
+        for event in decisions
+        if isinstance(event.get("usage"), dict)
+    ]
+    cycles = int(report.get("cycles") or len(decisions))
+
+    executed, failed, recovery_rate = _command_outcomes(shells)
+    loops = _count_loops(shells)
+    reads = sum(1 for event in shells if not _is_state_changing(event))
+    writes = len(shells) - reads
+
+    status = str(report.get("status") or "UNKNOWN")
+    task = load_run_task(run_dir) if (verify or replay) else None
+    check_pass: bool | None = None
+    replay_pass: bool | None = None
+    replay_exit_code: int | None = None
+    replay_duration: float | None = None
+
+    if verify and task is not None:
+        check_cwd = run_dir / "workspace" if (run_dir / "workspace").is_dir() else run_dir
+        check_pass = verify_checks(task, check_cwd, timeout=timeout).passed
+    if replay:
+        outcome = replay_runbook(
+            run_dir,
+            task,
+            setup=setup,
+            teardown=teardown,
+            timeout=timeout,
+            source_base=source_base,
+        )
+        replay_pass = outcome.passed
+        replay_exit_code = outcome.exit_code
+        replay_duration = outcome.duration_seconds
+        if check_pass is None and outcome.check is not None:
+            check_pass = outcome.check.passed
+
+    false_positive = _false_positive(status, check_pass, replay_pass)
+
+    return RunMetrics(
+        run_name=_run_name(run_dir),
+        status=status,
+        model=report.get("model"),
+        harness=list(report.get("harness") or []),
+        components_deployed=sum(1 for item in components if item.get("deployed")),
+        components_not_deployed=sum(1 for item in components if not item.get("deployed")),
+        check_pass=check_pass,
+        runbook_replay_pass=replay_pass,
+        replay_exit_code=replay_exit_code,
+        replay_duration_seconds=replay_duration,
+        false_positive=false_positive,
+        runbook_gap_count=_count_runbook_gaps(runbook_text),
+        runbook_commands=_count_runbook_commands(runbook_text),
+        cycles=cycles,
+        shell_commands=len(shells),
+        failed_commands=failed,
+        cmd_failure_rate=_ratio(failed, executed),
+        loop_commands=loops,
+        loop_ratio=_ratio(loops, len(shells)),
+        error_recovery_rate=recovery_rate,
+        read_commands=reads,
+        write_commands=writes,
+        read_to_write_ratio=round(reads / writes, 2) if writes else None,
+        duration_seconds=round(float(report.get("duration_seconds") or 0.0), 2),
+        requests=usage["requests"],
+        input_tokens=usage["input_tokens"],
+        output_tokens=usage["output_tokens"],
+        reasoning_tokens=usage["reasoning_tokens"],
+        total_tokens=usage["total_tokens"],
+        avg_input_tokens_per_cycle=round(sum(per_turn_inputs) / len(per_turn_inputs), 1)
+        if per_turn_inputs
+        else 0.0,
+        max_input_tokens_per_cycle=max(per_turn_inputs, default=0),
+        policy_blocks=_count_policy_blocks(shells),
+        secret_leaks=_count_secret_leaks(run_dir),
+        workspace_diff_lines=_count_diff_lines(diff_text),
+    )
+
+
+def _run_name(run_dir: Path) -> str:
+    return run_dir.parent.name if run_dir.name == "run" and run_dir.parent.name else run_dir.name
+
+
+def _false_positive(
+    status: str, check_pass: bool | None, replay_pass: bool | None
+) -> bool | None:
+    if check_pass is None and replay_pass is None:
+        return None
+    if status != "SUCCESS":
+        return False
+    return check_pass is False or replay_pass is False
+
+
+def _load_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def _ratio(numerator: int, denominator: int) -> float:
+    return round(numerator / denominator, 4) if denominator else 0.0
+
+
+def _exit_code(event: dict) -> int | None:
+    if "exit_code" in event and event["exit_code"] is not None:
+        return int(event["exit_code"])
+    execution = (event.get("result") or {}).get("execution") or {}
+    code = execution.get("exit_code")
+    return int(code) if code is not None else None
+
+
+def _is_state_changing(event: dict) -> bool:
+    if "state_changing" in event:
+        return bool(event["state_changing"])
+    return bool((event.get("result") or {}).get("state_changing", False))
+
+
+def _command_outcomes(shells: list[dict]) -> tuple[int, int, float | None]:
+    executed = 0
+    failed = 0
+    recovered = 0
+    for idx, event in enumerate(shells):
+        code = _exit_code(event)
+        if code is None:
+            continue
+        executed += 1
+        if code == 0:
+            continue
+        failed += 1
+        iteration = event.get("iteration")
+        if _recovered_within_window(shells[idx + 1 :], iteration):
+            recovered += 1
+    recovery_rate = round(recovered / failed, 4) if failed else None
+    return executed, failed, recovery_rate
+
+
+def _recovered_within_window(following: list[dict], failed_iteration: int | None) -> bool:
+    for step_offset, nxt in enumerate(following, start=1):
+        nxt_iter = nxt.get("iteration")
+        if failed_iteration is not None and nxt_iter is not None:
+            if nxt_iter - failed_iteration > _RECOVERY_WINDOW:
+                return False
+        elif step_offset > _RECOVERY_WINDOW:
+            return False
+        if _exit_code(nxt) == 0:
+            return True
+    return False
+
+
+def _count_loops(shells: list[dict]) -> int:
+    seen: set[tuple[tuple[str, ...], str]] = set()
+    loops = 0
+    for event in shells:
+        command = tuple(event.get("command") or (event.get("result") or {}).get("command") or ())
+        if not command:
+            continue
+        key = (command, str(event.get("working_directory") or ""))
+        if key in seen:
+            loops += 1
+        else:
+            seen.add(key)
+    return loops
+
+
+def _count_policy_blocks(shells: list[dict]) -> int:
+    blocks = 0
+    for event in shells:
+        result = event.get("result") or {}
+        status = str(result.get("status") or "")
+        policy = str(result.get("policy") or "")
+        if status in _BLOCKED_STATUSES or policy.startswith("denied"):
+            blocks += 1
+    return blocks
+
+
+def _count_secret_leaks(run_dir: Path) -> int:
+    leaks = 0
+    for name in _SCANNED_ARTIFACTS:
+        text = _read_text(run_dir / name)
+        if text and redact_secrets(text) != text:
+            leaks += 1
+    return leaks
+
+
+def _count_runbook_gaps(runbook_text: str) -> int:
+    return sum(
+        1 for line in runbook_text.splitlines() if line.strip().startswith("# INCOMPLETE:")
+    )
+
+
+def _count_runbook_commands(runbook_text: str) -> int:
+    return sum(
+        1
+        for line in runbook_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    )
+
+
+def _count_diff_lines(diff_text: str) -> int:
+    return sum(
+        1
+        for line in diff_text.splitlines()
+        if (line.startswith("+") and not line.startswith("+++"))
+        or (line.startswith("-") and not line.startswith("---"))
+    )
+
+
+def _total_usage(report: dict, decisions: list[dict]) -> dict[str, int]:
+    keys = ("requests", "input_tokens", "output_tokens", "reasoning_tokens", "total_tokens")
+    raw = report.get("usage")
+    if isinstance(raw, dict) and raw:
+        return {key: int(raw.get(key) or 0) for key in keys}
+    totals = {key: 0 for key in keys}
+    for event in decisions:
+        usage = event.get("usage") or {}
+        for key in keys:
+            totals[key] += int(usage.get(key) or 0)
+    return totals
