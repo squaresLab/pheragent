@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import time
 from collections.abc import Sequence
 from pathlib import Path
 
 from .components import HarnessComponent, TurnContext, build_instructions, default_components
+from .console import console, format_duration
 from .history import RunHistory
 from .interaction import input_state, input_value, missing_inputs, prompt_for_inputs
 from .llm import LLMClient, LLMError
@@ -127,6 +129,51 @@ def _shared_source_cache(output: Path) -> Path:
     return output.parent / ".source-cache"
 
 
+def _report_shell_step(iteration: int, max_cycles: int, decision: Decision, result: dict) -> None:
+    status = result.get("status", "")
+    execution = result.get("execution", {})
+    ok = status == "succeeded"
+    warn = status in {"dry_run", "approval_required", "declined"}
+    exit_code = execution.get("exit_code")
+    meta = None
+    if execution.get("timed_out"):
+        meta = "timed out"
+    elif not ok and exit_code is not None:
+        meta = f"exit {exit_code}"
+    elif not ok and status:
+        meta = status.replace("_", " ")
+    cmd_text = redact_secrets(shlex.join(result.get("command", decision.command)))
+    summary = redact_secrets(decision.reason) or cmd_text
+    detail = None
+    if not ok:
+        raw_err = next(
+            (
+                str(field)
+                for field in (
+                    execution.get("stderr"),
+                    execution.get("stdout"),
+                    result.get("reason"),
+                )
+                if field
+            ),
+            "",
+        )
+        tail_lines = [line for line in redact_secrets(raw_err).splitlines() if line.strip()][-5:]
+        detail = "\n".join([f"$ {cmd_text}", *tail_lines])
+    console.step(
+        iteration,
+        max_cycles,
+        "shell",
+        summary,
+        ok=ok,
+        warn=warn,
+        duration=execution.get("duration_seconds"),
+        meta=meta,
+        detail=detail,
+        log_path=execution.get("output_log"),
+    )
+
+
 def run_deployment_agent(
     task_path: Path,
     output: Path,
@@ -170,18 +217,23 @@ def run_deployment_agent(
         harness=harness_names,
         sandbox=sandbox,
     )
+    target_label = task.environment.context or task.environment.type
+    mode_label = "execute" if execute else "dry-run"
+    sandbox_label = "sandbox" if sandbox else "unsandboxed"
+    console.header(output.name, f"{model} · {target_label} · {mode_label} · {sandbox_label}")
     active_sandbox = Sandbox.for_run(output / "workspace", task) if sandbox else None
     for component in active_components:
         component.on_start(output, history)
 
     history.append("source_acquisition_started", sources=task.sources.model_dump(mode="json"))
     try:
-        acquired = DeploymentSources.acquire(
-            task,
-            base=task_path.parent,
-            cache_dir=_shared_source_cache(output),
-            workspace=output / "workspace",
-        )
+        with console.phase("Preparing workspace"):
+            acquired = DeploymentSources.acquire(
+                task,
+                base=task_path.parent,
+                cache_dir=_shared_source_cache(output),
+                workspace=output / "workspace",
+            )
     except Exception as exc:
         history.append("source_acquisition_failed", reason=str(exc))
         raise
@@ -235,21 +287,22 @@ def run_deployment_agent(
             payload=payload,
         )
         try:
-            decision, call_usage = (
-                decide(payload, iteration)
-                if decide
-                else client.complete(
-                    Decision,
-                    instructions=instructions,
-                    payload=payload,
-                    on_attempt=lambda attempt, _iteration=iteration: history.append(
-                        "model_attempt",
-                        iteration=_iteration,
-                        **{key: value for key, value in attempt.items() if key != "usage"},
-                        token_usage=attempt.get("usage", {}),
-                    ),
+            with console.phase(f"Thinking ({model} · {iteration}/{task.budgets.max_cycles})"):
+                decision, call_usage = (
+                    decide(payload, iteration)
+                    if decide
+                    else client.complete(
+                        Decision,
+                        instructions=instructions,
+                        payload=payload,
+                        on_attempt=lambda attempt, _iteration=iteration: history.append(
+                            "model_attempt",
+                            iteration=_iteration,
+                            **{key: value for key, value in attempt.items() if key != "usage"},
+                            token_usage=attempt.get("usage", {}),
+                        ),
+                    )
                 )
-            )
         except Exception as exc:
             history.append(
                 "model_error",
@@ -258,9 +311,15 @@ def run_deployment_agent(
                 response=getattr(exc, "response", ""),
                 usage=exc.usage if isinstance(exc, LLMError) else {},
             )
+            console.step(
+                iteration,
+                task.budgets.max_cycles,
+                "error",
+                redact_secrets(str(exc)),
+                ok=False,
+            )
             status, reason = "FAILED", f"decision failed: {exc}"
             break
-        print(f"agent: {decision.action}: {redact_secrets(decision.reason)}", flush=True)
         history.append(
             "decision",
             iteration=iteration,
@@ -269,6 +328,14 @@ def run_deployment_agent(
         )
         if decision.action == "finish":
             status, reason = _finished_status(components), decision.reason
+            console.step(
+                iteration,
+                task.budgets.max_cycles,
+                "finish",
+                redact_secrets(decision.reason),
+                ok=status == "SUCCESS",
+                warn=status == "PARTIAL_SUCCESS",
+            )
             break
 
         if decision.action == "ask":
@@ -284,6 +351,14 @@ def run_deployment_agent(
             if provided:
                 write_json(output / "task.json", task)
                 history.append("human_input", iteration=iteration, inputs=provided)
+            console.step(
+                iteration,
+                task.budgets.max_cycles,
+                "ask",
+                redact_secrets(decision.reason),
+                ok=not missing,
+                warn=bool(missing),
+            )
             if missing:
                 request = {
                     "status": "WAITING_FOR_INPUT",
@@ -328,6 +403,21 @@ def run_deployment_agent(
                 )
                 latest_feedback = {"status": "recorded", **component}
             history.append("record_result", iteration=iteration, result=latest_feedback)
+            rejected = latest_feedback.get("status") == "record_rejected"
+            record_label = (
+                f"{decision.component}: rejected"
+                if rejected
+                else f"{decision.component}: {'deployed' if decision.deployed else 'not deployed'}"
+            )
+            console.step(
+                iteration,
+                task.budgets.max_cycles,
+                "record",
+                redact_secrets(record_label),
+                ok=not rejected and bool(decision.deployed),
+                warn=not rejected and not decision.deployed,
+                detail=latest_feedback.get("reason") if rejected else None,
+            )
             continue
 
         stdin_value = None
@@ -339,6 +429,13 @@ def run_deployment_agent(
                     "reason": f"stdin input is unavailable: {decision.stdin_input}",
                 }
                 history.append("shell_result", iteration=iteration, result=latest_feedback)
+                console.step(
+                    iteration,
+                    task.budgets.max_cycles,
+                    "shell",
+                    redact_secrets(latest_feedback["reason"]),
+                    ok=False,
+                )
                 continue
             stdin_value, stdin_sensitive = input_value(task, decision.stdin_input, task_path.parent)
 
@@ -359,6 +456,7 @@ def run_deployment_agent(
                 event, iteration=_iteration, **data
             ),
         )
+        _report_shell_step(iteration, task.budgets.max_cycles, decision, result)
         extra_fields: dict = {}
         for component in active_components:
             component.after_shell(ctx, decision, result, extra_fields)
@@ -400,4 +498,13 @@ def run_deployment_agent(
     runbook = output / "runbook.sh"
     runbook.write_text(history.runbook(task), encoding="utf-8")
     runbook.chmod(0o755)
+    usage = report["usage"]
+    console.summary(
+        status,
+        {
+            "cycles": f"{iteration}/{task.budgets.max_cycles}",
+            "time": format_duration(report["duration_seconds"]),
+            "tokens": f"{usage.get('total_tokens', 0):,}",
+        },
+    )
     return report

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from ..deployment.agent import run_deployment_agent
 from ..deployment.components import ReflectionComponent, resolve_components
+from ..deployment.console import console
 from ..deployment.serialization import load_yaml
 from .metrics import AggregateMetrics, RunMetrics, aggregate_runs, evaluate_run
 from .reflexion import reflect_on_run
@@ -82,12 +83,18 @@ def run_suite(
     all_runs: list[RunMetrics] = []
     aggregates: list[AggregateMetrics] = []
     stop_reason: str | None = None
+    console.header(
+        f"Suite: {suite.name}",
+        f"{active_model} · {len(suite.tasks)} task(s) · {active_trials} trial(s) · {suite_split}",
+    )
 
     for variant_name, component_specs in suite.variants.items():
         if stop_reason:
             break
         variant_runs: list[RunMetrics] = []
-        for task_spec, task_path in zip(suite.tasks, resolved_tasks, strict=True):
+        for task_idx, (task_spec, task_path) in enumerate(
+            zip(suite.tasks, resolved_tasks, strict=True), start=1
+        ):
             if stop_reason:
                 break
             task_split = _infer_split(task_path)
@@ -95,21 +102,30 @@ def run_suite(
             teardown = _resolve_script(task_spec.teardown, task_path, "teardown.sh")
             reflections: list[str] = []
             for trial in range(1, active_trials + 1):
+                console.notice(
+                    "info",
+                    (
+                        f"Task {task_idx}/{len(suite.tasks)} · {task_spec.name} · "
+                        f"Trial {trial}/{active_trials} ({variant_name})"
+                    ),
+                )
                 if teardown:
-                    code, err = _run_shell(
-                        teardown, cwd=suite_path.parent, env=os.environ, timeout=180
-                    )
+                    with console.phase(f"Cleaning up {task_spec.name}"):
+                        code, err = _run_shell(
+                            teardown, cwd=suite_path.parent, env=os.environ, timeout=180
+                        )
                     if code != 0:
                         raise RuntimeError(
                             f"pre-trial teardown failed for {task_spec.name}: {err or code}"
                         )
                 if setup:
-                    code, err = _run_shell(
-                        setup,
-                        cwd=suite_path.parent,
-                        env=os.environ,
-                        timeout=max(300, suite.timeout),
-                    )
+                    with console.phase(f"Setting up {task_spec.name}"):
+                        code, err = _run_shell(
+                            setup,
+                            cwd=suite_path.parent,
+                            env=os.environ,
+                            timeout=max(300, suite.timeout),
+                        )
                     if code != 0:
                         raise RuntimeError(
                             f"pre-trial setup failed for {task_spec.name}: {err or code}"
@@ -131,18 +147,25 @@ def run_suite(
                         sandbox=active_sandbox,
                     )
                     should_replay = active_replay and report.get("status") == "SUCCESS"
-                    metrics = evaluate_run(
-                        run_dir,
-                        verify=True,
-                        replay=should_replay,
-                        setup=setup,
-                        teardown=teardown,
-                        timeout=suite.timeout,
-                        source_base=task_path.parent,
-                        split=task_split,
-                        task_name=task_spec.name,
+                    eval_label = (
+                        "Verifying + replaying runbook"
+                        if should_replay
+                        else "Verifying deployment"
                     )
+                    with console.phase(eval_label):
+                        metrics = evaluate_run(
+                            run_dir,
+                            verify=True,
+                            replay=should_replay,
+                            setup=setup,
+                            teardown=teardown,
+                            timeout=suite.timeout,
+                            source_base=task_path.parent,
+                            split=task_split,
+                            task_name=task_spec.name,
+                        )
                     write_evaluation(run_dir, metrics)
+                    _report_eval_summary(task_spec.name, metrics)
                 except BaseException:
                     trial_failed = True
                     raise
@@ -150,9 +173,10 @@ def run_suite(
                     shutil.rmtree(run_dir / "workspace", ignore_errors=True)
                     shutil.rmtree(run_dir / ".sandbox", ignore_errors=True)
                     if teardown:
-                        code, err = _run_shell(
-                            teardown, cwd=suite_path.parent, env=os.environ, timeout=180
-                        )
+                        with console.phase(f"Cleaning up {task_spec.name}"):
+                            code, err = _run_shell(
+                                teardown, cwd=suite_path.parent, env=os.environ, timeout=180
+                            )
                         if code != 0 and not trial_failed:
                             raise RuntimeError(
                                 f"post-trial teardown failed for {task_spec.name}: {err or code}"
@@ -164,17 +188,22 @@ def run_suite(
                         f"API credit balance exhausted during {run_name}; "
                         f"saved {len(all_runs)} completed run(s) to {root}"
                     )
-                    print(f"suite stopped early: {stop_reason}", flush=True)
+                    console.notice(
+                        "error",
+                        f"suite stopped early: {stop_reason}",
+                        hint="Top up API credits, then re-run remaining tasks.",
+                    )
                     break
                 if suite.reflexion:
                     if metrics.status == "SUCCESS" and metrics.check_pass is True:
                         break
                     if trial < active_trials:
-                        note = (
-                            reflector(run_dir, tuple(reflections))
-                            if reflector is not None
-                            else reflect_on_run(run_dir, reflections, model=active_model)
-                        )
+                        with console.phase(f"Reflecting on trial {trial}"):
+                            note = (
+                                reflector(run_dir, tuple(reflections))
+                                if reflector is not None
+                                else reflect_on_run(run_dir, reflections, model=active_model)
+                            )
                         if note:
                             (run_dir / "reflection.txt").write_text(note + "\n", encoding="utf-8")
                             reflections.append(note)
@@ -201,6 +230,24 @@ def run_suite(
     )
     (root / "suite-summary.md").write_text(summary, encoding="utf-8")
     return result
+
+
+def _report_eval_summary(task_name: str, metrics: RunMetrics) -> None:
+    check_label = (
+        "PASS" if metrics.check_pass is True else "FAIL" if metrics.check_pass is False else "N/A"
+    )
+    replay_label = (
+        "PASS"
+        if metrics.runbook_replay_pass is True
+        else "FAIL"
+        if metrics.runbook_replay_pass is False
+        else "SKIP"
+    )
+    verified = metrics.status == "SUCCESS" and metrics.check_pass is True
+    console.summary(
+        "VERIFIED PASS" if verified else "FAIL",
+        {"task": task_name, "check": check_label, "replay": replay_label},
+    )
 
 
 def _is_credit_exhausted(report: dict) -> bool:

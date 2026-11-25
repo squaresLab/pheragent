@@ -772,4 +772,6 @@ def test_run_suite_skips_replay_on_failure_and_stops_gracefully_on_credit_exhaus
     assert len(result.runs) == 1
     assert result.runs[0].runbook_replay_pass is None
     assert (out_dir / "suite-summary.md").is_file()
-    assert "suite stopped early: API credit balance exhausted" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "suite stopped early: API credit balance exhausted" in captured.err

@@ -13,9 +13,10 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 
+from .console import console
 from .redaction import redact_secrets
 from .sandbox import Sandbox
 from .sources import SourceWorkspace
@@ -200,7 +201,9 @@ def _stream_command(
     head = tail = ""
     output_characters = output_lines = 0
     finished = timed_out = False
-    with log_path.open("a", encoding="utf-8") as log:
+    verbose = console.verbose
+    phase_cm = nullcontext() if verbose else console.phase(f"Running: {safe(shlex.join(command))}")
+    with log_path.open("a", encoding="utf-8") as log, phase_cm as phase:
         while not finished:
             try:
                 chunk = chunks.get(timeout=0.1)
@@ -208,7 +211,10 @@ def _stream_command(
                     finished = True
                     continue
                 chunk = safe(chunk)
-                print(chunk, end="", flush=True)
+                if verbose:
+                    print(chunk, end="", file=sys.stderr, flush=True)
+                elif phase is not None:
+                    phase.update(chunk)
                 log.write(chunk)
                 log.flush()
                 output_characters += len(chunk)
