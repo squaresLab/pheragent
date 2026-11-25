@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy OpenSPP (with the web UI enabled) on this host using the repository's
+    supported Docker Compose route and verify the application and database are
+    reachable and healthy.
+  check:
+    - 'curl -fsS --retry 30 --retry-delay 5 --retry-connrefused -o /dev/null http://localhost:8069/web/login'
+sources:
+  repositories:
+    - location: https://github.com/OpenSPP/OpenSPP2.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 45
+  max_runtime_minutes: 30

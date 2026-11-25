@@ -1,0 +1,17 @@
+task:
+  objective: >-
+    Build Caddy v2 from source using Go (without Docker), start it in the
+    background serving HTTP 200 on port 8088 with its default admin API on
+    port 2019, and verify both endpoints respond cleanly.
+  check:
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-connrefused http://localhost:2019/config/ >/dev/null'
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:8088/'
+sources:
+  repositories:
+    - location: https://github.com/caddyserver/caddy.git
+      revision: v2.11.1
+environment:
+  type: shell
+budgets:
+  max_cycles: 25
+  max_runtime_minutes: 15

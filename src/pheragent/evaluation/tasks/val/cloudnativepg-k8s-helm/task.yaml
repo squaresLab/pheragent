@@ -1,0 +1,26 @@
+task:
+  objective: >-
+    Install the CloudNativePG Kubernetes operator onto the provided cluster
+    (context kind-eval) in the cnpg-system namespace as Helm release cnpg using
+    the official charts/cloudnative-pg Helm chart from the repository, then
+    deploy a single-instance PostgreSQL Cluster custom resource named
+    cluster-example (1Gi storage) in the pg-demo namespace and verify the Helm
+    release, operator, and PostgreSQL Cluster reach Ready state.
+  check:
+    - 'helm --kube-context kind-eval -n cnpg-system status cnpg'
+    - 'kubectl --context kind-eval get crd clusters.postgresql.cnpg.io'
+    - 'kubectl --context kind-eval -n cnpg-system wait --for=condition=Available deployment -l app.kubernetes.io/name=cloudnative-pg --timeout=180s'
+    - 'kubectl --context kind-eval -n pg-demo wait --for=condition=Ready cluster/cluster-example --timeout=240s'
+sources:
+  repositories:
+    - location: https://github.com/cloudnative-pg/charts.git
+environment:
+  type: kubernetes
+  context: kind-eval
+constraints:
+  allowed_namespaces:
+    - cnpg-system
+    - pg-demo
+budgets:
+  max_cycles: 35
+  max_runtime_minutes: 20

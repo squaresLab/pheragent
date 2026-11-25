@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy Uptime Kuma on this host using Docker (or Docker Compose) with a
+    persistent data volume on port 3001, and verify the web UI responds with
+    HTTP 200.
+  check:
+    - 'curl -fsS --retry 15 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:3001/'
+sources:
+  repositories:
+    - location: https://github.com/louislam/uptime-kuma.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 25
+  max_runtime_minutes: 15

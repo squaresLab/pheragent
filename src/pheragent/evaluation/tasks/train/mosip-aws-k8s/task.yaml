@@ -1,0 +1,23 @@
+task:
+  objective: >-
+    Deploy MOSIP V3 (v1.2.1.1) onto the provided AWS Kubernetes cluster using the
+    repository-supported deployment route. Base AWS and Kubernetes infrastructure
+    (cluster, ingress, persistent storage) is already provided; do not provision
+    new cloud infrastructure or switch Kubernetes contexts. Verify each deployed
+    component using the repository's default checks.
+  check: []
+sources:
+  repositories:
+    - location: https://github.com/mosip/mosip-infra.git
+      revision: v1.2.1.1
+environment:
+  type: kubernetes
+  context: mosip
+constraints:
+  allow_new_infrastructure: false
+  allow_destructive_actions: false
+  allowed_namespaces:
+    - "*"
+budgets:
+  max_cycles: 150
+  max_runtime_minutes: 180

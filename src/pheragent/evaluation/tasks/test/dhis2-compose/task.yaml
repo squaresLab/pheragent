@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy DHIS2 with its PostgreSQL/PostGIS database on this host using the
+    repository's Docker Compose deployment setup on port 8080, and verify
+    /api/system/ping responds with pong.
+  check:
+    - 'curl -fsS --retry 30 --retry-delay 5 --retry-connrefused http://localhost:8080/api/system/ping | grep -qx "pong"'
+sources:
+  repositories:
+    - location: https://github.com/dhis2/docker-deployment.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 30

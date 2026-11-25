@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy CKAN with its PostgreSQL, Solr, Redis, and NGINX services on this
+    host using the repository's Docker Compose setup on HTTPS port 8443, and
+    verify /api/3/action/status_show returns a successful status response.
+  check:
+    - 'curl -kfsS --retry 30 --retry-delay 5 --retry-connrefused https://localhost:8443/api/3/action/status_show | grep -Eq "\"success\"[[:space:]]*:[[:space:]]*true"'
+sources:
+  repositories:
+    - location: https://github.com/ckan/ckan-docker.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 30

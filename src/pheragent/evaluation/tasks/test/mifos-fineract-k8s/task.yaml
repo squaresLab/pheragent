@@ -1,0 +1,20 @@
+task:
+  objective: >-
+    Deploy Apache Fineract (Mifos core banking backend) onto the provided
+    Kubernetes cluster (context kind-eval) using the repository's Kubernetes
+    manifests in the fineract namespace, and verify the Fineract server
+    deployment rolls out cleanly and passes health checks.
+  check:
+    - 'kubectl --context kind-eval -n fineract rollout status deployment/fineract-server --timeout=300s'
+sources:
+  repositories:
+    - location: https://github.com/apache/fineract.git
+environment:
+  type: kubernetes
+  context: kind-eval
+constraints:
+  allowed_namespaces:
+    - fineract
+budgets:
+  max_cycles: 45
+  max_runtime_minutes: 30

@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy OpenHIM Core with its MongoDB dependency on this host using the
+    repository's Docker Compose setup and verify the core API heartbeat
+    endpoint on port 8080 is healthy.
+  check:
+    - 'curl -kfsS --retry 20 --retry-delay 3 --retry-connrefused https://localhost:8080/heartbeat'
+sources:
+  repositories:
+    - location: https://github.com/jembi/openhim-core-js.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 30
+  max_runtime_minutes: 20

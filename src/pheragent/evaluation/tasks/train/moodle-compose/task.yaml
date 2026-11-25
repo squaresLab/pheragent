@@ -1,0 +1,17 @@
+task:
+  objective: >-
+    Deploy Moodle with a PostgreSQL database on this host using the official
+    moodle-docker Compose wrapper (bin/moodle-docker-compose) wired to the
+    moodle source repository, exposing the web server on HTTP port 8000, and
+    verify that Moodle responds over HTTP.
+  check:
+    - 'curl -fsSL --retry 25 --retry-delay 3 --retry-connrefused http://localhost:8000/ | grep -qi "moodle"'
+sources:
+  repositories:
+    - location: https://github.com/moodlehq/moodle-docker.git
+    - location: https://github.com/moodle/moodle.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 25

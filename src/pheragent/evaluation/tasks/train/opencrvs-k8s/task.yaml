@@ -1,0 +1,17 @@
+task:
+  objective: >-
+    Deploy OpenCRVS (Civil Registration and Vital Statistics) onto the provided
+    Kubernetes cluster (context opencrvs) using the repository's supported
+    deployment route, and verify the core gateway and UI services are healthy.
+  check: []
+sources:
+  repositories:
+    - location: https://github.com/opencrvs/opencrvs-countryconfig.git
+    - location: https://github.com/opencrvs/opencrvs-core.git
+      revision: v2.1.2
+environment:
+  type: kubernetes
+  context: opencrvs
+budgets:
+  max_cycles: 80
+  max_runtime_minutes: 90

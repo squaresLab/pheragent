@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy an X-Road Security Server on this host using the repository's
+    supported Docker route, and verify the Security Server admin UI on port
+    4000 responds over HTTPS.
+  check:
+    - 'curl -kfsS --retry 25 --retry-delay 5 --retry-connrefused -o /dev/null https://localhost:4000/'
+sources:
+  repositories:
+    - location: https://github.com/nordic-institute/X-Road.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 45
+  max_runtime_minutes: 35

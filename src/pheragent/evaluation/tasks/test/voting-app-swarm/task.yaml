@@ -1,0 +1,19 @@
+task:
+  objective: >-
+    Deploy the example voting app onto this host's local Docker Swarm cluster
+    as stack "vote" using docker stack deploy and the repository's
+    docker-stack.yml, exposing the vote UI on HTTP port 5000 and the result UI
+    on HTTP port 5001, and verify the Swarm services and both HTTP endpoints
+    respond successfully.
+  check:
+    - 'docker stack services vote | grep -q vote_vote'
+    - 'curl -fsS --retry 20 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:5000/'
+    - 'curl -fsS --retry 20 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:5001/'
+sources:
+  repositories:
+    - location: https://github.com/dockersamples/example-voting-app.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 30
+  max_runtime_minutes: 15

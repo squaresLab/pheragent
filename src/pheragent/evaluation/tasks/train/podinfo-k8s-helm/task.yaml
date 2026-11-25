@@ -1,0 +1,25 @@
+task:
+  objective: >-
+    Deploy podinfo onto the provided Kubernetes cluster (context kind-eval, with
+    ingress-nginx already installed and mapped to host port 18080) using the
+    repository's Helm chart in the podinfo namespace. Expose podinfo via an
+    Ingress for host podinfo.127.0.0.1.nip.io, and verify /healthz and /readyz
+    through the Ingress.
+  check:
+    - 'helm --kube-context kind-eval -n podinfo status podinfo >/dev/null'
+    - 'kubectl --context kind-eval -n podinfo rollout status deployment/podinfo --timeout=120s'
+    - 'curl -fsS --retry 15 --retry-delay 2 --retry-connrefused -H "Host: podinfo.127.0.0.1.nip.io" http://127.0.0.1:18080/healthz'
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-connrefused -H "Host: podinfo.127.0.0.1.nip.io" http://127.0.0.1:18080/readyz'
+sources:
+  repositories:
+    - location: https://github.com/stefanprodan/podinfo.git
+      revision: 6.17.0
+environment:
+  type: kubernetes
+  context: kind-eval
+constraints:
+  allowed_namespaces:
+    - podinfo
+budgets:
+  max_cycles: 30
+  max_runtime_minutes: 90

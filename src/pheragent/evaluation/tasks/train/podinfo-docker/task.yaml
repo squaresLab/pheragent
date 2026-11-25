@@ -1,0 +1,16 @@
+task:
+  objective: >-
+    Deploy podinfo on this host using Docker (or Docker Compose) on port 9898
+    and verify its /healthz and /readyz endpoints return HTTP 200.
+  check:
+    - 'curl -fsS --retry 15 --retry-delay 2 --retry-all-errors http://localhost:9898/healthz'
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-all-errors http://localhost:9898/readyz'
+sources:
+  repositories:
+    - location: https://github.com/stefanprodan/podinfo.git
+      revision: 6.17.0
+environment:
+  type: shell
+budgets:
+  max_cycles: 30
+  max_runtime_minutes: 90

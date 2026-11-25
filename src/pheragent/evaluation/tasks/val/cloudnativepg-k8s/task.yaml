@@ -1,0 +1,25 @@
+task:
+  objective: >-
+    Install the CloudNativePG Kubernetes operator onto the provided cluster
+    (context kind-eval) in the cnpg-system namespace using server-side apply
+    of the repository's operator manifest, then deploy a single-instance
+    PostgreSQL Cluster custom resource named cluster-example (1Gi storage) in
+    the pg-demo namespace and verify both the operator and PostgreSQL Cluster
+    reach Ready state.
+  check:
+    - 'kubectl --context kind-eval get crd clusters.postgresql.cnpg.io'
+    - 'kubectl --context kind-eval -n cnpg-system wait --for=condition=Available deployment -l app.kubernetes.io/name=cloudnative-pg --timeout=180s'
+    - 'kubectl --context kind-eval -n pg-demo wait --for=condition=Ready cluster/cluster-example --timeout=240s'
+sources:
+  repositories:
+    - location: https://github.com/cloudnative-pg/cloudnative-pg.git
+environment:
+  type: kubernetes
+  context: kind-eval
+constraints:
+  allowed_namespaces:
+    - cnpg-system
+    - pg-demo
+budgets:
+  max_cycles: 35
+  max_runtime_minutes: 20

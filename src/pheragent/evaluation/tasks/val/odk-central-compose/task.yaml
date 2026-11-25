@@ -1,0 +1,16 @@
+task:
+  objective: >-
+    Deploy ODK Central locally on this host using Docker Compose with self-signed
+    TLS (localhost) according to the repository documentation, and verify the
+    web frontend and version endpoint are reachable over HTTPS.
+  check:
+    - 'curl -kfsS --retry 20 --retry-delay 3 --retry-connrefused https://localhost/version.txt'
+    - 'curl -kfsS --retry 10 --retry-delay 2 --retry-connrefused -o /dev/null https://localhost/'
+sources:
+  repositories:
+    - location: https://github.com/getodk/central.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 45
+  max_runtime_minutes: 35

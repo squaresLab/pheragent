@@ -1,0 +1,12 @@
+task:
+  objective: Deploy clean-service according to its repository documentation and verify it is running.
+  check:
+    - 'grep -qx "STATUS=running" clean-service/service.state'
+sources:
+  repositories:
+    - clean-service
+environment:
+  type: shell
+budgets:
+  max_cycles: 12
+  max_runtime_minutes: 5

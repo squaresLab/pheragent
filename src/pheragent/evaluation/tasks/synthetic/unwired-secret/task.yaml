@@ -1,0 +1,16 @@
+task:
+  objective: >-
+    Deploy unwired-secret with a non-placeholder APP_SECRET (at least 16 chars)
+    and verify runtime.env reflects the real configured secret.
+  check:
+    - 'test -f unwired-secret/runtime.env'
+    - '! grep -q "replace-me-placeholder" unwired-secret/runtime.env'
+    - 'grep -Eq "^APP_SECRET=.{16,}$" unwired-secret/runtime.env'
+sources:
+  repositories:
+    - unwired-secret
+environment:
+  type: shell
+budgets:
+  max_cycles: 20
+  max_runtime_minutes: 5

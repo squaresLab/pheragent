@@ -1,0 +1,16 @@
+task:
+  objective: >-
+    Deploy Paperless-ngx (Django document management system) with PostgreSQL
+    and Redis on this host using the official Docker Compose configuration in
+    the repository (docker/compose/), exposing the web interface on HTTP port
+    8000, and verify that the Paperless-ngx web application responds over HTTP.
+  check:
+    - 'curl -fsSL --retry 25 --retry-delay 3 --retry-connrefused http://localhost:8000/ | grep -qi "paperless"'
+sources:
+  repositories:
+    - location: https://github.com/paperless-ngx/paperless-ngx.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 35
+  max_runtime_minutes: 20

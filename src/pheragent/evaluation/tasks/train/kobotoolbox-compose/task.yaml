@@ -1,0 +1,18 @@
+task:
+  objective: >-
+    Deploy KoboToolbox on this host in workstation/development mode using the
+    kobo-install Python installer and Docker Compose stack (backend and
+    frontend), configured for local domain kobo.local (KPI subdomain
+    kf.kobo.local) exposed on HTTP port 8080, and verify the service health
+    endpoint and KPI web interface respond successfully.
+  check:
+    - 'curl -fsS --retry 25 --retry-delay 3 --retry-connrefused -H "Host: kf.kobo.local" http://localhost:8080/service_health/'
+    - 'curl -fsSL --retry 15 --retry-delay 2 --retry-connrefused -H "Host: kf.kobo.local" -o /dev/null http://localhost:8080/'
+sources:
+  repositories:
+    - location: https://github.com/kobotoolbox/kobo-install.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 50
+  max_runtime_minutes: 35

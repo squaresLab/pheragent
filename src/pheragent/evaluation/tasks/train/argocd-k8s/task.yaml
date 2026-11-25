@@ -1,0 +1,25 @@
+task:
+  objective: >-
+    Deploy Argo CD onto the provided Kubernetes cluster (context kind-eval) in
+    the argocd namespace using the repository's official installation manifests
+    (including CRDs), and verify that the Applications CRD, argocd-server,
+    argocd-repo-server, argocd-application-controller, and the initial admin
+    secret are all ready.
+  check:
+    - 'kubectl --context kind-eval get crd applications.argoproj.io'
+    - 'kubectl --context kind-eval -n argocd rollout status deployment/argocd-server --timeout=180s'
+    - 'kubectl --context kind-eval -n argocd rollout status deployment/argocd-repo-server --timeout=180s'
+    - 'kubectl --context kind-eval -n argocd rollout status statefulset/argocd-application-controller --timeout=180s'
+    - 'kubectl --context kind-eval -n argocd get secret argocd-initial-admin-secret'
+sources:
+  repositories:
+    - location: https://github.com/argoproj/argo-cd.git
+environment:
+  type: kubernetes
+  context: kind-eval
+constraints:
+  allowed_namespaces:
+    - argocd
+budgets:
+  max_cycles: 30
+  max_runtime_minutes: 20

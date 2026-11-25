@@ -1,0 +1,16 @@
+task:
+  objective: >-
+    Deploy farmOS (Drupal/PHP) with a PostgreSQL database on this host using
+    Docker Compose based on the repository's Docker configuration, exposing the
+    web interface on HTTP port 8084, and verify that the farmOS web application
+    responds over HTTP.
+  check:
+    - 'curl -fsSL --retry 20 --retry-delay 3 --retry-connrefused http://localhost:8084/ | grep -qiE "farmOS|Drupal"'
+sources:
+  repositories:
+    - location: https://github.com/farmOS/farmOS.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 35
+  max_runtime_minutes: 20

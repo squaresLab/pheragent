@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy Apache Fineract (Mifos core banking backend) with its database on
+    this host using the repository's Docker Compose setup, and verify the
+    Spring Boot Actuator health endpoint on port 8443 reports UP.
+  check:
+    - 'curl -kfsS --retry 30 --retry-delay 5 --retry-connrefused https://localhost:8443/fineract-provider/actuator/health | grep -q "\"status\":\"UP\""'
+sources:
+  repositories:
+    - location: https://github.com/apache/fineract.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 30

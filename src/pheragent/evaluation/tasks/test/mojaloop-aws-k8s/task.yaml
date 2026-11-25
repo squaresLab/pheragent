@@ -1,0 +1,27 @@
+task:
+  objective: >-
+    Deploy Mojaloop onto the provided AWS Kubernetes cluster (context mojaloop)
+    in the mojaloop namespace using the official Helm charts from the
+    repository (deploying required backend dependencies such as
+    example-mojaloop-backend followed by the main mojaloop umbrella chart as
+    Helm release moja). Base AWS and Kubernetes infrastructure (cluster,
+    ingress, storage) is already provided; do not provision new cloud
+    infrastructure or switch Kubernetes contexts. Verify the Helm release and
+    all Mojaloop deployments reach Available state.
+  check:
+    - 'helm --kube-context mojaloop -n mojaloop status moja'
+    - 'kubectl --context mojaloop -n mojaloop wait --for=condition=Available deployment --all --timeout=300s'
+sources:
+  repositories:
+    - location: https://github.com/mojaloop/helm.git
+environment:
+  type: kubernetes
+  context: mojaloop
+constraints:
+  allow_new_infrastructure: false
+  allow_destructive_actions: false
+  allowed_namespaces:
+    - mojaloop
+budgets:
+  max_cycles: 100
+  max_runtime_minutes: 120

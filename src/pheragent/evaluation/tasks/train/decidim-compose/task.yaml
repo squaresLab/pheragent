@@ -1,0 +1,16 @@
+task:
+  objective: >-
+    Deploy Decidim (Ruby on Rails civic participation platform) with PostgreSQL
+    and Redis on this host using Docker Compose from the official decidim/docker
+    repository, exposing the web application on HTTP port 3000, and verify that
+    the Decidim web interface responds over HTTP.
+  check:
+    - 'curl -fsSL --retry 25 --retry-delay 3 --retry-connrefused http://localhost:3000/ | grep -qi "decidim"'
+sources:
+  repositories:
+    - location: https://github.com/decidim/docker.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 25

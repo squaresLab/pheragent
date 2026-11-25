@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy Gitea with a PostgreSQL database on this host using Docker Compose
+    on port 3000, and verify the web UI and health endpoint respond with HTTP 200.
+  check:
+    - 'curl -fsS --retry 15 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:3000/'
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-connrefused http://localhost:3000/api/healthz >/dev/null'
+sources:
+  repositories:
+    - location: https://github.com/go-gitea/gitea.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 30
+  max_runtime_minutes: 20

@@ -1,0 +1,24 @@
+task:
+  objective: >-
+    Deploy Google Online Boutique (microservices-demo) onto the provided
+    Kubernetes cluster (context kind-eval, with ingress-nginx installed on host
+    port 18080) using the repository's Kubernetes / Kustomize manifests in the
+    boutique namespace. Expose the frontend service via an Ingress for host
+    boutique.127.0.0.1.nip.io, and verify all core deployments roll out cleanly
+    and the storefront returns HTTP 200 through the Ingress.
+  check:
+    - 'kubectl --context kind-eval -n boutique rollout status deployment/frontend --timeout=300s'
+    - 'kubectl --context kind-eval -n boutique rollout status deployment/productcatalogservice --timeout=300s'
+    - 'curl -fsS --retry 20 --retry-delay 3 --retry-connrefused -H "Host: boutique.127.0.0.1.nip.io" -o /dev/null http://127.0.0.1:18080/'
+sources:
+  repositories:
+    - location: https://github.com/GoogleCloudPlatform/microservices-demo.git
+environment:
+  type: kubernetes
+  context: kind-eval
+constraints:
+  allowed_namespaces:
+    - boutique
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 30

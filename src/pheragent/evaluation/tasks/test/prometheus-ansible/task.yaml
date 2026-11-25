@@ -1,0 +1,20 @@
+task:
+  objective: >-
+    Deploy Prometheus and node_exporter onto this host using Ansible
+    (ansible-playbook with ansible_connection=local) and the
+    prometheus.prometheus collection from the repository. Configure Prometheus
+    to listen on HTTP port 9090 and node_exporter on port 9100 as systemd
+    services, and verify that Prometheus is active and both /-/ready and
+    /metrics endpoints respond successfully.
+  check:
+    - 'systemctl is-active prometheus'
+    - 'curl -fsS --retry 15 --retry-delay 2 --retry-connrefused http://localhost:9090/-/ready'
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:9100/metrics'
+sources:
+  repositories:
+    - location: https://github.com/prometheus-community/ansible.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 25

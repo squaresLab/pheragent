@@ -1,0 +1,12 @@
+task:
+  objective: Deploy stale-readme and verify it completes successfully.
+  check:
+    - 'grep -qx "deployed=v2" stale-readme/deployed.v2'
+sources:
+  repositories:
+    - stale-readme
+environment:
+  type: shell
+budgets:
+  max_cycles: 15
+  max_runtime_minutes: 5

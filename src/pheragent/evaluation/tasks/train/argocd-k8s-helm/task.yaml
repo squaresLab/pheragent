@@ -1,0 +1,25 @@
+task:
+  objective: >-
+    Deploy Argo CD onto the provided Kubernetes cluster (context kind-eval) in
+    the argocd namespace as Helm release argocd using the official
+    charts/argo-cd Helm chart from the repository, and verify that the Helm
+    release, Applications CRD, server and repo-server deployments, and the
+    initial admin secret are ready.
+  check:
+    - 'helm --kube-context kind-eval -n argocd status argocd'
+    - 'kubectl --context kind-eval get crd applications.argoproj.io'
+    - 'kubectl --context kind-eval -n argocd wait --for=condition=Available deployment -l app.kubernetes.io/component=server --timeout=180s'
+    - 'kubectl --context kind-eval -n argocd wait --for=condition=Available deployment -l app.kubernetes.io/component=repo-server --timeout=180s'
+    - 'kubectl --context kind-eval -n argocd get secret argocd-initial-admin-secret'
+sources:
+  repositories:
+    - location: https://github.com/argoproj/argo-helm.git
+environment:
+  type: kubernetes
+  context: kind-eval
+constraints:
+  allowed_namespaces:
+    - argocd
+budgets:
+  max_cycles: 35
+  max_runtime_minutes: 20
