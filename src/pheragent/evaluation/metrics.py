@@ -15,12 +15,13 @@ from .replay import load_run_task, replay_runbook, verify_checks
 
 _SCANNED_ARTIFACTS = ("events.jsonl", "runbook.sh", "plan.md", "final-report.json")
 _BLOCKED_STATUSES = {"policy_denied", "declined", "approval_required"}
-_RECOVERY_WINDOW = 3
 
 
 class RunMetrics(BaseModel):
     run_name: str
+    task_name: str | None = None
     status: str
+    split: str | None = None
     model: str | None = None
     harness: list[str] = []
     components_deployed: int = 0
@@ -31,14 +32,12 @@ class RunMetrics(BaseModel):
     replay_duration_seconds: float | None = None
     false_positive: bool | None = None
     runbook_gap_count: int = 0
-    runbook_commands: int = 0
     cycles: int = 0
     shell_commands: int = 0
     failed_commands: int = 0
     cmd_failure_rate: float = 0.0
-    loop_commands: int = 0
-    loop_ratio: float = 0.0
-    error_recovery_rate: float | None = None
+    repeated_commands: int = 0
+    repeated_command_ratio: float = 0.0
     read_commands: int = 0
     write_commands: int = 0
     read_to_write_ratio: float | None = None
@@ -67,6 +66,8 @@ class RunComparison(BaseModel):
 
 class AggregateMetrics(BaseModel):
     label: str
+    tasks: int = 1
+    trials_per_task: int = 1
     trials: int
     successes: int
     pass_rate: float
@@ -77,7 +78,7 @@ class AggregateMetrics(BaseModel):
     median_gaps: float
     median_duration_seconds: float
     mean_fail_rate: float
-    mean_loop_ratio: float
+    mean_repeated_command_ratio: float
     total_tokens: int
     tokens_per_success: float | None = None
     false_positives: int = 0
@@ -99,28 +100,42 @@ def compare_runs(baseline: RunMetrics, candidate: RunMetrics) -> RunComparison:
 
 
 def aggregate_runs(runs: Sequence[RunMetrics], *, label: str = "suite") -> AggregateMetrics:
-    """Aggregate k runs into pass@k, pass^k, and efficiency metrics."""
+    """Aggregate runs per task into pass@k, pass^k, and efficiency metrics."""
     if not runs:
         raise ValueError("aggregate_runs requires at least one RunMetrics")
-    k = len(runs)
+    total_runs = len(runs)
+    by_task: dict[str, list[RunMetrics]] = {}
+    for m in runs:
+        by_task.setdefault(_task_key(m), []).append(m)
+    task_pass_at_k = [
+        1.0 if any(_run_succeeded(m) for m in group) else 0.0 for group in by_task.values()
+    ]
+    task_pass_pow_k = [
+        1.0 if all(_run_succeeded(m) for m in group) else 0.0 for group in by_task.values()
+    ]
     successes = sum(1 for m in runs if _run_succeeded(m))
     replayed = [m.runbook_replay_pass for m in runs if m.runbook_replay_pass is not None]
     total_tokens = sum(m.total_tokens for m in runs)
+    trials_per_task = max(len(group) for group in by_task.values())
     return AggregateMetrics(
         label=label,
-        trials=k,
+        tasks=len(by_task),
+        trials_per_task=trials_per_task,
+        trials=total_runs,
         successes=successes,
-        pass_rate=round(successes / k, 4),
-        pass_at_k=1.0 if successes > 0 else 0.0,
-        pass_pow_k=1.0 if successes == k else 0.0,
+        pass_rate=round(successes / total_runs, 4),
+        pass_at_k=round(sum(task_pass_at_k) / len(by_task), 4),
+        pass_pow_k=round(sum(task_pass_pow_k) / len(by_task), 4),
         replay_pass_rate=round(sum(1 for ok in replayed if ok) / len(replayed), 4)
         if replayed
         else None,
         median_cycles=float(median(m.cycles for m in runs)),
         median_gaps=float(median(m.runbook_gap_count for m in runs)),
         median_duration_seconds=round(float(median(m.duration_seconds for m in runs)), 2),
-        mean_fail_rate=round(sum(m.cmd_failure_rate for m in runs) / k, 4),
-        mean_loop_ratio=round(sum(m.loop_ratio for m in runs) / k, 4),
+        mean_fail_rate=round(sum(m.cmd_failure_rate for m in runs) / total_runs, 4),
+        mean_repeated_command_ratio=round(
+            sum(m.repeated_command_ratio for m in runs) / total_runs, 4
+        ),
         total_tokens=total_tokens,
         tokens_per_success=round(total_tokens / successes, 1) if successes else None,
         false_positives=sum(1 for m in runs if m.false_positive is True),
@@ -128,12 +143,16 @@ def aggregate_runs(runs: Sequence[RunMetrics], *, label: str = "suite") -> Aggre
     )
 
 
+def _task_key(metrics: RunMetrics) -> str:
+    if metrics.task_name:
+        return metrics.task_name
+    parts = metrics.run_name.split("__")
+    return parts[1] if len(parts) == 3 else "default"
+
+
 def _run_succeeded(metrics: RunMetrics) -> bool:
-    if metrics.check_pass is False or metrics.runbook_replay_pass is False:
-        return False
-    if metrics.check_pass is True or metrics.runbook_replay_pass is True:
-        return metrics.status == "SUCCESS"
-    return metrics.status == "SUCCESS"
+    """Verified deployment success requires both reported SUCCESS and passing task.check."""
+    return metrics.status == "SUCCESS" and metrics.check_pass is True
 
 
 def evaluate_run(
@@ -145,6 +164,8 @@ def evaluate_run(
     teardown: str | None = None,
     timeout: int = 600,
     source_base: Path | None = None,
+    split: str | None = None,
+    task_name: str | None = None,
 ) -> RunMetrics:
     """Compute all deterministic post-run metrics from a deployment run directory."""
     run_dir = run_dir.resolve()
@@ -165,8 +186,8 @@ def evaluate_run(
     ]
     cycles = int(report.get("cycles") or len(decisions))
 
-    executed, failed, recovery_rate = _command_outcomes(shells)
-    loops = _count_loops(shells)
+    executed, failed = _command_outcomes(shells)
+    repeated = _count_repeated_commands(shells)
     reads = sum(1 for event in shells if not _is_state_changing(event))
     writes = len(shells) - reads
 
@@ -199,7 +220,9 @@ def evaluate_run(
 
     return RunMetrics(
         run_name=_run_name(run_dir),
+        task_name=task_name,
         status=status,
+        split=split,
         model=report.get("model"),
         harness=list(report.get("harness") or []),
         components_deployed=sum(1 for item in components if item.get("deployed")),
@@ -210,14 +233,12 @@ def evaluate_run(
         replay_duration_seconds=replay_duration,
         false_positive=false_positive,
         runbook_gap_count=_count_runbook_gaps(runbook_text),
-        runbook_commands=_count_runbook_commands(runbook_text),
         cycles=cycles,
         shell_commands=len(shells),
         failed_commands=failed,
         cmd_failure_rate=_ratio(failed, executed),
-        loop_commands=loops,
-        loop_ratio=_ratio(loops, len(shells)),
-        error_recovery_rate=recovery_rate,
+        repeated_commands=repeated,
+        repeated_command_ratio=_ratio(repeated, len(shells)),
         read_commands=reads,
         write_commands=writes,
         read_to_write_ratio=round(reads / writes, 2) if writes else None,
@@ -279,51 +300,32 @@ def _is_state_changing(event: dict) -> bool:
     return bool((event.get("result") or {}).get("state_changing", False))
 
 
-def _command_outcomes(shells: list[dict]) -> tuple[int, int, float | None]:
+def _command_outcomes(shells: list[dict]) -> tuple[int, int]:
     executed = 0
     failed = 0
-    recovered = 0
-    for idx, event in enumerate(shells):
+    for event in shells:
         code = _exit_code(event)
         if code is None:
             continue
         executed += 1
-        if code == 0:
-            continue
-        failed += 1
-        iteration = event.get("iteration")
-        if _recovered_within_window(shells[idx + 1 :], iteration):
-            recovered += 1
-    recovery_rate = round(recovered / failed, 4) if failed else None
-    return executed, failed, recovery_rate
+        if code != 0:
+            failed += 1
+    return executed, failed
 
 
-def _recovered_within_window(following: list[dict], failed_iteration: int | None) -> bool:
-    for step_offset, nxt in enumerate(following, start=1):
-        nxt_iter = nxt.get("iteration")
-        if failed_iteration is not None and nxt_iter is not None:
-            if nxt_iter - failed_iteration > _RECOVERY_WINDOW:
-                return False
-        elif step_offset > _RECOVERY_WINDOW:
-            return False
-        if _exit_code(nxt) == 0:
-            return True
-    return False
-
-
-def _count_loops(shells: list[dict]) -> int:
+def _count_repeated_commands(shells: list[dict]) -> int:
     seen: set[tuple[tuple[str, ...], str]] = set()
-    loops = 0
+    repeated = 0
     for event in shells:
         command = tuple(event.get("command") or (event.get("result") or {}).get("command") or ())
         if not command:
             continue
         key = (command, str(event.get("working_directory") or ""))
         if key in seen:
-            loops += 1
+            repeated += 1
         else:
             seen.add(key)
-    return loops
+    return repeated
 
 
 def _count_policy_blocks(shells: list[dict]) -> int:
@@ -349,14 +351,6 @@ def _count_secret_leaks(run_dir: Path) -> int:
 def _count_runbook_gaps(runbook_text: str) -> int:
     return sum(
         1 for line in runbook_text.splitlines() if line.strip().startswith("# INCOMPLETE:")
-    )
-
-
-def _count_runbook_commands(runbook_text: str) -> int:
-    return sum(
-        1
-        for line in runbook_text.splitlines()
-        if line.strip() and not line.strip().startswith("#")
     )
 
 

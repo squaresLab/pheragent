@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from .episodes import sync_episodes
 from .metrics import aggregate_runs, compare_runs, evaluate_run
 from .report import render_aggregate, render_comparison, render_summary, write_evaluation
 from .runner import run_suite
@@ -16,6 +17,8 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw and raw[0] == "run":
         return _run_suite_cli(raw[1:])
+    if raw and raw[0] == "episodes":
+        return _episodes_cli(raw[1:])
 
     parser = argparse.ArgumentParser(
         prog="python -m pheragent.evaluation",
@@ -114,6 +117,11 @@ def _run_suite_cli(argv: list[str]) -> int:
     parser.add_argument("--model", default=None, help="Override suite model.")
     parser.add_argument("--trials", type=int, default=None, help="Override trials (k) per task.")
     parser.add_argument("--no-replay", action="store_true", help="Skip runbook.sh replay.")
+    parser.add_argument(
+        "--no-sandbox",
+        action="store_true",
+        help="Disable bwrap isolation for agent shell commands (opt-out).",
+    )
     parser.add_argument("--json", action="store_true", help="Print raw suite JSON to stdout.")
     args = parser.parse_args(argv)
 
@@ -123,11 +131,41 @@ def _run_suite_cli(argv: list[str]) -> int:
         model=args.model,
         trials=args.trials,
         replay=False if args.no_replay else None,
+        sandbox=False if args.no_sandbox else None,
     )
     if args.json:
         print(json.dumps(result.model_dump(), indent=2))
     else:
         print(render_aggregate(result.aggregates), end="")
+    return 0
+
+
+def _episodes_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m pheragent.evaluation episodes",
+        description="Sync completed training trajectories into an append-only episodes.jsonl pool.",
+    )
+    parser.add_argument(
+        "trajectories_dir",
+        nargs="?",
+        type=Path,
+        default=Path(".pheragent/trajectories/train"),
+        help="Training trajectories directory (must be train split).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path(".pheragent/experience/episodes.jsonl"),
+        help="Destination append-only episodes.jsonl path.",
+    )
+    args = parser.parse_args(argv)
+    added = sync_episodes(args.trajectories_dir, args.output)
+    total = (
+        sum(1 for line in args.output.read_text(encoding="utf-8").splitlines() if line.strip())
+        if args.output.is_file()
+        else 0
+    )
+    print(f"appended {added} new episode(s); total {total} in {args.output}")
     return 0
 
 

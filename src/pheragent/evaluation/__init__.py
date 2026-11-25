@@ -1,5 +1,6 @@
 """Internal evaluation suite for HerAgent deployment runs."""
 
+from .episodes import ActionStep, Episode, extract_episode, extract_repair_spans, sync_episodes
 from .metrics import (
     AggregateMetrics,
     RunComparison,
@@ -13,8 +14,10 @@ from .report import render_aggregate, render_comparison, render_summary, write_e
 from .runner import EvalSuite, SuiteResult, SuiteTaskSpec, run_suite
 
 __all__ = [
+    "ActionStep",
     "AggregateMetrics",
     "CheckOutcome",
+    "Episode",
     "EvalSuite",
     "ReplayOutcome",
     "RunComparison",
@@ -24,11 +27,14 @@ __all__ = [
     "aggregate_runs",
     "compare_runs",
     "evaluate_run",
+    "extract_episode",
+    "extract_repair_spans",
     "render_aggregate",
     "render_comparison",
     "render_summary",
     "replay_runbook",
     "run_suite",
+    "sync_episodes",
     "verify_checks",
     "write_evaluation",
 ]

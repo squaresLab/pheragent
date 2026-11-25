@@ -180,4 +180,4 @@ def _run_shell(
     except subprocess.TimeoutExpired:
         return 124, f"timed out after {timeout}s"
     stderr = (completed.stderr or completed.stdout or "").strip()
-    return completed.returncode, stderr[:400]
+    return completed.returncode, stderr[-400:]

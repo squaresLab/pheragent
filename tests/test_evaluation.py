@@ -132,14 +132,12 @@ def test_evaluate_run_computes_all_deterministic_metrics(tmp_path: Path) -> None
     assert m.components_deployed == 1
     assert m.components_not_deployed == 1
     assert m.runbook_gap_count == 1
-    assert m.runbook_commands == 2
     assert m.cycles == 4
     assert m.shell_commands == 4
     assert m.failed_commands == 1
     assert m.cmd_failure_rate == round(1 / 3, 4)
-    assert m.loop_commands == 1
-    assert m.loop_ratio == 0.25
-    assert m.error_recovery_rate == 1.0
+    assert m.repeated_commands == 1
+    assert m.repeated_command_ratio == 0.25
     assert m.read_commands == 2
     assert m.write_commands == 2
     assert m.read_to_write_ratio == 1.0
@@ -171,9 +169,7 @@ def test_render_summary_and_write_evaluation(tmp_path: Path) -> None:
 
     assert metrics_path.exists()
     assert summary_path.read_text(encoding="utf-8") == table
-    expected = (
-        "| sample | SUCCESS | — | — | 1 | 4 | 33.3% | 25.0% | 100.0% | 9.0k | 2m 05s | 0 |"
-    )
+    expected = "| sample | SUCCESS | — | — | 1 | 4 | 33.3% | 25.0% | 9.0k | 2m 05s | 0 |"
     assert expected in table
 
 
@@ -374,7 +370,8 @@ def test_cli_compare_and_aggregate_modes(tmp_path: Path, capsys) -> None:
         eval_main(["--aggregate", "--label", "ablation-a", str(run_a), str(run_b), "--no-write"])
         == 0
     )
-    assert "| ablation-a | 2 | 2/2 (100%) | 1.00 | 1.00 |" in capsys.readouterr().out
+    # Without external check_pass=True, reported SUCCESS is not counted as verified success.
+    assert "| ablation-a | 2 | 0/2 (0%) | 0.00 | 0.00 |" in capsys.readouterr().out
 
 
 def test_resolve_components_and_unknown_error() -> None:
@@ -448,12 +445,14 @@ def test_run_suite_ablation_and_zero_token_replay_on_local_fixture(tmp_path: Pat
         }
 
     out_dir = tmp_path / "out"
-    result = run_suite(suite_file, out_dir, decide=decide)
+    result = run_suite(suite_file, out_dir, decide=decide, sandbox=False)
 
     assert len(result.aggregates) == 2
+    assert result.split == "synthetic"
     assert [a.label for a in result.aggregates] == ["with-memory", "no-memory"]
     for run in result.runs:
         assert run.status == "SUCCESS"
+        assert run.split == "synthetic"
         assert run.check_pass is True
         assert run.runbook_replay_pass is True
         assert run.false_positive is False
@@ -461,6 +460,7 @@ def test_run_suite_ablation_and_zero_token_replay_on_local_fixture(tmp_path: Pat
     assert result.runs[0].harness == ["plan", "recent_history:10", "repeat_guard:3", "budget"]
     assert result.runs[1].harness == ["plan", "repeat_guard:3", "budget"]
     assert (out_dir / "suite-metrics.json").exists()
+    assert not (out_dir / "with-memory__clean-service__t1" / "workspace").exists()
     summary = (out_dir / "suite-summary.md").read_text(encoding="utf-8")
     assert "| with-memory | 1 | 1/1 (100%) | 1.00 | 1.00 | 100.0% |" in summary
     assert "| no-memory | 1 | 1/1 (100%) | 1.00 | 1.00 | 100.0% |" in summary
@@ -500,7 +500,7 @@ def test_task_catalog_and_research_suites_validate() -> None:
     } <= splits["val"][0]
 
     suite_files = sorted(Path("research").glob("*.yaml"))
-    assert len(suite_files) == 4
+    assert len(suite_files) >= 4
     for path in suite_files:
         suite = EvalSuite.model_validate(load_yaml(path))
         for item in suite.tasks:
@@ -566,7 +566,7 @@ def test_run_suite_auto_discovers_and_runs_setup_and_teardown_scripts(tmp_path: 
             ), {}
         return Decision.model_validate({"action": "finish", "reason": "done"}), {}
 
-    result = run_suite(suite_file, tmp_path / "out", decide=decide)
+    result = run_suite(suite_file, tmp_path / "out", decide=decide, sandbox=False)
     assert result.runs[0].runbook_replay_pass is True
     assert lifecycle.read_text(encoding="utf-8").splitlines() == [
         "teardown",
@@ -575,3 +575,167 @@ def test_run_suite_auto_discovers_and_runs_setup_and_teardown_scripts(tmp_path: 
         "setup",
         "teardown",
     ]
+
+
+def test_aggregate_runs_computes_per_task_pass_at_k_and_requires_verified_check() -> None:
+    runs = [
+        RunMetrics(
+            run_name="base__task-a__t1",
+            task_name="task-a",
+            status="SUCCESS",
+            check_pass=True,
+            runbook_replay_pass=False,
+            cycles=10,
+            total_tokens=10_000,
+            duration_seconds=60.0,
+        ),
+        RunMetrics(
+            run_name="base__task-b__t1",
+            task_name="task-b",
+            status="SUCCESS",
+            check_pass=None,  # Unverified SUCCESS must not count as verified pass.
+            cycles=10,
+            total_tokens=10_000,
+            duration_seconds=60.0,
+        ),
+    ]
+    agg = aggregate_runs(runs, label="base")
+
+    assert agg.tasks == 2
+    assert agg.trials_per_task == 1
+    assert agg.trials == 2
+    assert agg.successes == 1
+    assert agg.pass_at_k == 0.5
+    assert agg.pass_pow_k == 0.5
+    assert "| base | 1 | 1/2 (50%) | 0.50 | 0.50 | 0.0% |" in render_aggregate([agg])
+
+
+def test_run_suite_runs_finally_cleanup_on_exception_and_reports_teardown_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pytest
+
+    from pheragent.evaluation import runner as runner_mod
+
+    task_dir = tmp_path / "fail-task"
+    repo_dir = task_dir / "app"
+    repo_dir.mkdir(parents=True)
+    lifecycle = tmp_path / "lifecycle.log"
+    (task_dir / "teardown.sh").write_text(
+        f"#!/bin/sh\nset -eu\necho teardown >> {lifecycle}\n", encoding="utf-8"
+    )
+    (task_dir / "task.yaml").write_text(
+        "task:\n  objective: Deploy app\n  check: ['true']\n"
+        "sources:\n  repositories: ['app']\nenvironment:\n  type: shell\n",
+        encoding="utf-8",
+    )
+    suite_file = tmp_path / "suite.yaml"
+    suite_file.write_text(
+        f"name: cleanup-test\ntrials: 1\nreplay: false\nsandbox: false\n"
+        f"tasks:\n  - name: app\n    task: {task_dir / 'task.yaml'}\n"
+        f"variants:\n  base: [recent_history:5]\n",
+        encoding="utf-8",
+    )
+
+    real_evaluate = runner_mod.evaluate_run
+
+    def boom(*_args, **_kwargs):
+        raise ValueError("simulated crash")
+
+    def finish(_p, _i):
+        return Decision.model_validate({"action": "finish", "reason": "ok"}), {}
+    monkeypatch.setattr(runner_mod, "evaluate_run", boom)
+    out_dir = tmp_path / "out-crash"
+    with pytest.raises(ValueError, match="simulated crash"):
+        run_suite(suite_file, out_dir, decide=finish, sandbox=False)
+    assert lifecycle.read_text(encoding="utf-8").splitlines() == ["teardown", "teardown"]
+    assert not (out_dir / "base__app__t1" / "workspace").exists()
+
+    # Post-trial teardown failure must be reported loudly.
+    monkeypatch.setattr(runner_mod, "evaluate_run", real_evaluate)
+    marker = tmp_path / "td-count"
+    (task_dir / "teardown.sh").write_text(
+        f"#!/bin/sh\nset -eu\nif [ -f {marker} ]; then exit 9; fi\ntouch {marker}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="post-trial teardown failed"):
+        run_suite(suite_file, tmp_path / "out-td-fail", decide=finish, sandbox=False)
+
+
+def test_run_suite_reflexion_retries_with_reflection_and_stops_on_success(tmp_path: Path) -> None:
+    task_dir = tmp_path / "reflex-task"
+    repo_dir = task_dir / "app"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "install.sh").write_text("#!/bin/sh\ntouch ok\n", encoding="utf-8")
+    (repo_dir / "install.sh").chmod(0o755)
+    (task_dir / "task.yaml").write_text(
+        "task:\n  objective: Deploy app\n  check: ['test -f app/ok']\n"
+        "sources:\n  repositories: ['app']\nenvironment:\n  type: shell\n",
+        encoding="utf-8",
+    )
+    suite_file = tmp_path / "suite.yaml"
+    suite_file.write_text(
+        f"name: reflex-test\ntrials: 3\nreplay: false\nsandbox: false\nreflexion: true\n"
+        f"tasks:\n  - name: app\n    task: {task_dir / 'task.yaml'}\n"
+        f"variants:\n  base: [recent_history:5]\n",
+        encoding="utf-8",
+    )
+
+    seen_reflections: list[list[str]] = []
+
+    def decide(payload: dict, iteration: int):
+        refs = payload.get("past_reflections") or []
+        if iteration == 1:
+            seen_reflections.append(list(refs))
+        # Trial 1 (no reflections) fails early; Trial 2 (with reflection) installs and verifies.
+        if not refs:
+            return Decision.model_validate({"action": "finish", "reason": "gave up"}), {}
+        if iteration == 1:
+            return Decision.model_validate(
+                {
+                    "action": "shell",
+                    "reason": "install",
+                    "command": ["./install.sh"],
+                    "working_directory": "app",
+                }
+            ), {}
+        if iteration == 2:
+            return Decision.model_validate(
+                {
+                    "action": "shell",
+                    "reason": "verify",
+                    "command": ["test", "-f", "ok"],
+                    "working_directory": "app",
+                }
+            ), {}
+        if iteration == 3:
+            seqs = [item["result"]["event_sequence"] for item in payload["recent_history"]]
+            return Decision.model_validate(
+                {
+                    "action": "record",
+                    "reason": "verified",
+                    "component": "app",
+                    "deployed": True,
+                    "evidence_events": seqs,
+                    "verification_events": [seqs[-1]],
+                }
+            ), {}
+        return Decision.model_validate({"action": "finish", "reason": "done"}), {}
+
+    out_dir = tmp_path / "out-reflex"
+    result = run_suite(
+        suite_file,
+        out_dir,
+        decide=decide,
+        sandbox=False,
+        reflector=lambda _run_dir, _past: "Run ./install.sh before finishing.",
+    )
+
+    # Stopped early after Trial 2 succeeded (did not run Trial 3).
+    assert len(result.runs) == 2
+    assert result.runs[0].check_pass is False
+    assert result.runs[1].check_pass is True
+    assert seen_reflections == [[], ["Run ./install.sh before finishing."]]
+    assert (out_dir / "base__app__t1" / "reflection.txt").read_text(encoding="utf-8").strip() == (
+        "Run ./install.sh before finishing."
+    )

@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from ..deployment.agent import run_deployment_agent
-from ..deployment.components import resolve_components
+from ..deployment.components import ReflectionComponent, resolve_components
 from ..deployment.serialization import load_yaml
 from .metrics import AggregateMetrics, RunMetrics, aggregate_runs, evaluate_run
+from .reflexion import reflect_on_run
 from .replay import _run_shell
 from .report import render_aggregate, render_summary, write_evaluation
 
@@ -30,13 +32,19 @@ class EvalSuite(BaseModel):
     model: str = "gpt-5.6-terra"
     trials: int = Field(default=1, gt=0)
     replay: bool = True
+    sandbox: bool = True
+    reflexion: bool = False
     timeout: int = Field(default=600, gt=0)
     tasks: list[SuiteTaskSpec] = Field(min_length=1)
     variants: dict[str, list[str]] = Field(min_length=1)
 
 
+_KNOWN_SPLITS = {"train", "val", "test", "synthetic"}
+
+
 class SuiteResult(BaseModel):
     suite_name: str
+    split: str = "custom"
     model: str
     trials: int
     aggregates: list[AggregateMetrics]
@@ -50,8 +58,10 @@ def run_suite(
     model: str | None = None,
     trials: int | None = None,
     replay: bool | None = None,
+    sandbox: bool | None = None,
     execute: bool = True,
     decide=None,
+    reflector=None,
 ) -> SuiteResult:
     """Execute every variant x task x trial in a suite YAML and emit paper-ready reports."""
     suite_path = suite_path.resolve()
@@ -59,9 +69,14 @@ def run_suite(
     active_model = model or suite.model
     active_trials = trials or suite.trials
     active_replay = suite.replay if replay is None else replay
+    active_sandbox = suite.sandbox if sandbox is None else sandbox
 
+    resolved_tasks = [_resolve_task_path(suite_path.parent, spec.task) for spec in suite.tasks]
+    suite_split = _suite_split(resolved_tasks)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    root = (output_dir or Path(".pheragent/evals") / f"{suite.name}-{stamp}").resolve()
+    root = (
+        output_dir or Path(".pheragent/trajectories") / suite_split / f"{suite.name}-{stamp}"
+    ).resolve()
     root.mkdir(parents=True, exist_ok=True)
 
     all_runs: list[RunMetrics] = []
@@ -69,10 +84,11 @@ def run_suite(
 
     for variant_name, component_specs in suite.variants.items():
         variant_runs: list[RunMetrics] = []
-        for task_spec in suite.tasks:
-            task_path = _resolve_task_path(suite_path.parent, task_spec.task)
+        for task_spec, task_path in zip(suite.tasks, resolved_tasks, strict=True):
+            task_split = _infer_split(task_path)
             setup = _resolve_script(task_spec.setup, task_path, "setup.sh")
             teardown = _resolve_script(task_spec.teardown, task_path, "teardown.sh")
+            reflections: list[str] = []
             for trial in range(1, active_trials + 1):
                 if teardown:
                     code, err = _run_shell(
@@ -84,7 +100,10 @@ def run_suite(
                         )
                 if setup:
                     code, err = _run_shell(
-                        setup, cwd=suite_path.parent, env=os.environ, timeout=300
+                        setup,
+                        cwd=suite_path.parent,
+                        env=os.environ,
+                        timeout=max(300, suite.timeout),
                     )
                     if code != 0:
                         raise RuntimeError(
@@ -93,32 +112,64 @@ def run_suite(
                 run_name = f"{variant_name}__{task_spec.name}__t{trial}"
                 run_dir = root / run_name
                 components = resolve_components(component_specs)
-                run_deployment_agent(
-                    task_path,
-                    run_dir,
-                    model=active_model,
-                    execute=execute,
-                    decide=decide,
-                    harness_components=components,
-                )
-                metrics = evaluate_run(
-                    run_dir,
-                    verify=True,
-                    replay=active_replay,
-                    setup=setup,
-                    teardown=teardown,
-                    timeout=suite.timeout,
-                    source_base=task_path.parent,
-                )
-                write_evaluation(run_dir, metrics)
-                if teardown:
-                    _run_shell(teardown, cwd=suite_path.parent, env=os.environ, timeout=180)
+                if suite.reflexion and reflections:
+                    components = (*components, ReflectionComponent(reflections))
+                trial_failed = False
+                try:
+                    run_deployment_agent(
+                        task_path,
+                        run_dir,
+                        model=active_model,
+                        execute=execute,
+                        decide=decide,
+                        harness_components=components,
+                        sandbox=active_sandbox,
+                    )
+                    metrics = evaluate_run(
+                        run_dir,
+                        verify=True,
+                        replay=active_replay,
+                        setup=setup,
+                        teardown=teardown,
+                        timeout=suite.timeout,
+                        source_base=task_path.parent,
+                        split=task_split,
+                        task_name=task_spec.name,
+                    )
+                    write_evaluation(run_dir, metrics)
+                except BaseException:
+                    trial_failed = True
+                    raise
+                finally:
+                    shutil.rmtree(run_dir / "workspace", ignore_errors=True)
+                    shutil.rmtree(run_dir / ".sandbox", ignore_errors=True)
+                    if teardown:
+                        code, err = _run_shell(
+                            teardown, cwd=suite_path.parent, env=os.environ, timeout=180
+                        )
+                        if code != 0 and not trial_failed:
+                            raise RuntimeError(
+                                f"post-trial teardown failed for {task_spec.name}: {err or code}"
+                            )
                 variant_runs.append(metrics)
                 all_runs.append(metrics)
+                if suite.reflexion:
+                    if metrics.status == "SUCCESS" and metrics.check_pass is True:
+                        break
+                    if trial < active_trials:
+                        note = (
+                            reflector(run_dir, tuple(reflections))
+                            if reflector is not None
+                            else reflect_on_run(run_dir, reflections, model=active_model)
+                        )
+                        if note:
+                            (run_dir / "reflection.txt").write_text(note + "\n", encoding="utf-8")
+                            reflections.append(note)
         aggregates.append(aggregate_runs(variant_runs, label=variant_name))
 
     result = SuiteResult(
         suite_name=suite.name,
+        split=suite_split,
         model=active_model,
         trials=active_trials,
         aggregates=aggregates,
@@ -136,6 +187,19 @@ def run_suite(
     )
     (root / "suite-summary.md").write_text(summary, encoding="utf-8")
     return result
+
+
+def _infer_split(task_path: Path) -> str | None:
+    """Infer train/val/test/synthetic from a canonical tasks/<split>/<name>/task.yaml path."""
+    parent_split = task_path.resolve().parent.parent.name
+    return parent_split if parent_split in _KNOWN_SPLITS else None
+
+
+def _suite_split(task_paths: list[Path]) -> str:
+    found = {_infer_split(path) for path in task_paths} - {None}
+    if len(found) == 1:
+        return next(iter(found))  # type: ignore[return-value]
+    return "mixed" if len(found) > 1 else "custom"
 
 
 def _resolve_task_path(suite_dir: Path, task_path: Path) -> Path:
