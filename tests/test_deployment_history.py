@@ -195,10 +195,13 @@ def test_runbook_contains_only_successful_recorded_changes(tmp_path: Path) -> No
     assert "https://example.invalid/repo.git @ " + "a" * 40 in runbook
     assert 'git clone https://example.invalid/repo.git "$WORKSPACE"/repo' in runbook
     assert 'git -C "$WORKSPACE"/repo checkout -q ' + "a" * 40 in runbook
+    # Deterministic extraction captures earlier config tweaks automatically.
+    assert "sed -i s/old/new/ install.sh" in runbook
     assert "./install.sh" in runbook
+    assert runbook.index("sed -i") < runbook.index("./install.sh")
     assert "appctl status" not in runbook
     assert "INCOMPLETE" in runbook
-    assert "omits successful changes" in runbook
+    assert "has no recorded component check" in runbook
     assert runbook.index("exit 1") < runbook.index("./install.sh")
 
 
@@ -291,11 +294,11 @@ def test_runbook_command_normalizes_absolute_working_directory(tmp_path: Path) -
     workspace = run_dir / "workspace"
     workspace.mkdir(parents=True)
     event = {
-        "command": ["./install.sh"],
+        "command": ["./install.sh", str(workspace / "repo" / "config.yaml")],
         "working_directory": str(workspace / "repo"),
     }
     command = _runbook_command(event, run_dir, stdin_name=None, inputs={})
-    assert command == '(cd "$WORKSPACE"/repo && ./install.sh)'
+    assert command == '(cd "$WORKSPACE"/repo && ./install.sh "$WORKSPACE"/repo/config.yaml)'
 
     event_escaping = {
         "command": ["./install.sh"],
@@ -436,5 +439,71 @@ def test_runbook_ignores_rejected_stdin_keeps_source_name_and_guards_approval(
     assert "ChecklistText" not in runbook
     assert "# Source unwired-secret: unwired-secret @ abc123" in runbook
     assert 'if [ "${RUNBOOK_AUTO_APPROVE:-}" != "1" ]; then' in runbook
+
+
+def test_runbook_accepts_final_check_after_fix_and_rejects_stale_only_check(
+    tmp_path: Path,
+) -> None:
+    history = RunHistory(tmp_path)
+    history.append(
+        "sources_acquired",
+        sources={"sources": [{"id": "repo", "location": "repo", "content_hash": "abc"}]},
+    )
+    a1 = history.append(
+        "shell_result",
+        command=["docker", "compose", "up", "-d"],
+        working_directory="repo",
+        state_changing=True,
+        exit_code=0,
+    )
+    c1 = history.append(
+        "shell_result",
+        command=["curl", "-fsS", "http://localhost:3000/health"],
+        working_directory="repo",
+        state_changing=False,
+        exit_code=0,
+    )
+    a2 = history.append(
+        "shell_result",
+        command=["docker", "compose", "restart"],
+        working_directory="repo",
+        state_changing=True,
+        exit_code=0,
+    )
+    c2 = history.append(
+        "shell_result",
+        command=["curl", "-fsS", "http://localhost:3000/health"],
+        working_directory="repo",
+        state_changing=False,
+        exit_code=0,
+    )
+    history.append(
+        "component_recorded",
+        component="web",
+        deployed=True,
+        evidence_events=[a1["sequence"], c1["sequence"], a2["sequence"], c2["sequence"]],
+        verification_events=[c1["sequence"], c2["sequence"]],
+    )
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy web"},
+            "sources": {"repositories": ["repo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    runbook = history.runbook(task)
+    assert "INCOMPLETE" not in runbook
+    assert "docker compose up -d" in runbook
+    assert "docker compose restart" in runbook
+
+    # If only the stale check (c1) is recorded after a2, it must still be flagged.
+    history.append(
+        "component_recorded",
+        component="web",
+        deployed=True,
+        evidence_events=[a1["sequence"], c1["sequence"], a2["sequence"]],
+        verification_events=[c1["sequence"]],
+    )
+    assert "check predates its last action" in history.runbook(task)
 
 

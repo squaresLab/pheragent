@@ -103,21 +103,9 @@ class SourceWorkspace:
             if source.path.is_file():
                 shutil.copy2(source.path, target)
             elif source.kind == SourceKind.GIT:
-                subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(source.path),
-                        "worktree",
-                        "add",
-                        "--detach",
-                        str(target),
-                        source.manifest.resolved_revision or "HEAD",
-                    ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
+                # Copy the checked-out repo (including .git) so each workspace is
+                # self-contained inside bwrap without pointing back into .source-cache.
+                shutil.copytree(source.path, target, symlinks=True)
             else:
                 shutil.copytree(
                     source.path,

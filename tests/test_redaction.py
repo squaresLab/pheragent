@@ -39,3 +39,22 @@ def test_redaction_removes_secret_values_in_json_model_output() -> None:
     assert redact_secrets("https://user:password@example.org/repo.git") == (
         "https://[REDACTED]@example.org/repo.git"
     )
+
+
+def test_redaction_preserves_code_editing_secret_keys_while_redacting_config_lines() -> None:
+    python_edit = "p.write_text(s.replace(old, 'APP_SECRET: ' + secrets.token_hex(32), 1))"
+    sed_edit = "sed -i 's/DB_PASSWORD=old/DB_PASSWORD=new/' .env"
+    assert redact_secrets(python_edit) == python_edit
+    assert redact_secrets(sed_edit) == sed_edit
+
+    config = "\n".join(
+        (
+            "APP_SECRET=my-real-secret-123",
+            "  db_password: hunter2",
+            'export API_TOKEN="abc999"',
+            "- CLIENT_SECRET=xyz",
+        )
+    )
+    redacted = redact_secrets(config)
+    for secret in ("my-real-secret-123", "hunter2", "abc999", "xyz"):
+        assert secret not in redacted

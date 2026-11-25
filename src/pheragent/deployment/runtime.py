@@ -17,6 +17,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from .redaction import redact_secrets
+from .sandbox import Sandbox
 from .sources import SourceWorkspace
 from .task import Decision, DeploymentTask
 
@@ -126,11 +127,17 @@ def _stream_command(
     stdin_value: str | None,
     stdin_sensitive: bool,
     log_path: Path,
+    sandbox: Sandbox | None = None,
     output_limit: int = 8_000,
 ) -> dict:
     env = os.environ.copy()
     if task.environment.kubeconfig:
         env["KUBECONFIG"] = str(task.environment.kubeconfig.resolve())
+    exec_command = command
+    exec_cwd = cwd
+    if sandbox is not None:
+        exec_command, env = sandbox.wrap(command, env, cwd=cwd)
+        exec_cwd = None
     secret = stdin_value.rstrip("\n") if stdin_sensitive and stdin_value else ""
 
     def safe(text: str) -> str:
@@ -140,8 +147,8 @@ def _stream_command(
     started = time.monotonic()
     try:
         process = subprocess.Popen(
-            command,
-            cwd=cwd,
+            exec_command,
+            cwd=exec_cwd,
             env=env,
             stdin=subprocess.PIPE if stdin_value is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -412,6 +419,7 @@ def execute_command(
     stdin_value: str | None = None,
     stdin_sensitive: bool = False,
     log_path: Path,
+    sandbox: Sandbox | None = None,
     on_event: Callable[[str, dict], None] | None = None,
 ) -> dict:
     def record(event: str, **data) -> None:
@@ -469,6 +477,7 @@ def execute_command(
         stdin_value=stdin_value,
         stdin_sensitive=stdin_sensitive,
         log_path=log_path,
+        sandbox=sandbox,
     )
     return {
         "status": "succeeded" if execution["exit_code"] == 0 else "command_failed",

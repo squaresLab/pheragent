@@ -7,7 +7,8 @@ _SENSITIVE_NAME = (
     r"authorization)"
 )
 _KEY_VALUE_PATTERN = re.compile(
-    rf'(?im)^(?P<prefix>\s*[^#\n:={{}}\[\]"]*{_SENSITIVE_NAME}[^\n:={{}}\[\]"]*\s*[:=]\s*)'
+    rf"(?im)^(?P<prefix>[+-]?\s*(?:export\s+|-\s+)?[A-Za-z0-9_.\s-]*{_SENSITIVE_NAME}"
+    r"[A-Za-z0-9_.\s-]*\s*[:=]\s*)"
     r"(?P<value>[^\n#]*)(?P<suffix>\s*(?:#.*)?)$"
 )
 _FLAG_PATTERN = re.compile(rf"(?i)(?P<prefix>--{_SENSITIVE_NAME}(?:=|\s+))(?P<value>[^\s]+)")

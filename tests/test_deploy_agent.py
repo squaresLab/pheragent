@@ -31,7 +31,7 @@ def _task(
                     **({"check": check} if check else {}),
                 },
                 "sources": {"repositories": [str(source)]},
-                "environment": {"type": "shell", "sandbox": True},
+                "environment": {"type": "shell"},
                 "budgets": {"max_cycles": max_cycles, "max_runtime_minutes": 2},
             }
         )
@@ -588,6 +588,7 @@ def test_agent_resumes_from_plan_and_recent_history(tmp_path: Path) -> None:
                 component="sample",
                 deployed=True,
                 evidence_events=evidence,
+                verification_events=[evidence[-1]],
             ), {}
         return _decision("finish", "deployment complete"), {}
 
@@ -807,3 +808,83 @@ def test_agent_runs_cleanly_with_ablated_components(tmp_path: Path) -> None:
     assert "plan.md" not in req["instructions"]
     assert "Recent history" not in req["instructions"]
     assert "Budget finalization" in req["instructions"]
+
+
+def test_deployed_record_requires_nonempty_verification_events(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "install.sh").write_text("#!/bin/sh\ntouch installed\n", encoding="utf-8")
+    (source / "install.sh").chmod(0o755)
+    task = tmp_path / "task.yaml"
+    _task(task, source, max_cycles=6)
+    output = tmp_path / "verify-contract"
+    record_results: list[dict] = []
+
+    def decide(payload: dict, iteration: int):
+        recent = payload.get("recent_history") or []
+        if recent and recent[-1]["decision"]["action"] == "record":
+            record_results.append(recent[-1]["result"])
+        if iteration == 1:
+            return _decision(
+                "shell", "install", command=["./install.sh"], working_directory="source"
+            ), {}
+        if iteration == 2:
+            # Install succeeded, but no verification_events provided -> must be rejected.
+            install_seq = recent[-1]["result"]["event_sequence"]
+            return _decision(
+                "record",
+                "claim deployed without check",
+                component="app",
+                deployed=True,
+                evidence_events=[install_seq],
+                verification_events=[],
+            ), {}
+        if iteration == 3:
+            return _decision(
+                "shell", "verify", command=["test", "-f", "installed"], working_directory="source"
+            ), {}
+        if iteration == 4:
+            seqs = [
+                turn["result"]["event_sequence"]
+                for turn in recent
+                if turn["decision"]["action"] == "shell"
+            ]
+            return _decision(
+                "record",
+                "deployed and verified",
+                component="app",
+                deployed=True,
+                evidence_events=seqs,
+                verification_events=[seqs[-1]],
+            ), {}
+        return _decision("finish", "done"), {}
+
+    report = run_deployment_agent(task, output, execute=True, decide=decide)
+
+    assert record_results[0]["status"] == "record_rejected"
+    assert record_results[1]["status"] == "recorded"
+    assert report["status"] == "SUCCESS"
+    assert report["components"][0]["deployed"] is True
+
+
+def test_repeat_guard_warning_uses_configured_limit(tmp_path: Path) -> None:
+    from pheragent.deployment.components import RepeatGuardComponent, TurnContext
+    from pheragent.deployment.history import RunHistory
+
+    guard = RepeatGuardComponent(limit=2)
+    history = RunHistory(tmp_path)
+    guard.on_start(tmp_path, history)
+    ctx = TurnContext(
+        output=tmp_path, history=history, iteration=1, requests_left=5, remaining_seconds=60.0
+    )
+    decision = _decision("shell", "check", command=["ls"])
+    first_result = {
+        "status": "succeeded",
+        "execution": {"exit_code": 0, "stdout": "a", "stderr": ""},
+    }
+    second_result = dict(first_result)
+
+    guard.after_shell(ctx, decision, first_result, {})
+    assert "repeat_limit" not in first_result
+    guard.after_shell(ctx, decision, second_result, {})
+    assert "2 times" in second_result["repeat_limit"]

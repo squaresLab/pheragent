@@ -14,6 +14,7 @@ from .interaction import input_state, input_value, missing_inputs, prompt_for_in
 from .llm import LLMClient, LLMError
 from .redaction import redact_secrets
 from .runtime import execute_command
+from .sandbox import Sandbox
 from .serialization import load_yaml, write_json, write_yaml
 from .sources import DeploymentSources
 from .task import Decision, DeploymentTask
@@ -118,6 +119,14 @@ def _finished_status(components: dict[str, dict]) -> str:
     return "PARTIAL_SUCCESS" if deployed else "FAILED"
 
 
+def _shared_source_cache(output: Path) -> Path:
+    """Share one .source-cache under .pheragent when running there; keep tmp dirs isolated."""
+    for ancestor in output.resolve().parents:
+        if ancestor.name == ".pheragent":
+            return ancestor / ".source-cache"
+    return output.parent / ".source-cache"
+
+
 def run_deployment_agent(
     task_path: Path,
     output: Path,
@@ -127,6 +136,7 @@ def run_deployment_agent(
     resume: bool = False,
     decide=None,
     harness_components: Sequence[HarnessComponent] | None = None,
+    sandbox: bool = False,
 ) -> dict:
     started = time.monotonic()
     task_path = task_path.resolve()
@@ -158,7 +168,9 @@ def run_deployment_agent(
         model=model,
         execute=execute,
         harness=harness_names,
+        sandbox=sandbox,
     )
+    active_sandbox = Sandbox.for_run(output / "workspace", task) if sandbox else None
     for component in active_components:
         component.on_start(output, history)
 
@@ -167,7 +179,7 @@ def run_deployment_agent(
         acquired = DeploymentSources.acquire(
             task,
             base=task_path.parent,
-            cache_dir=output.parent / ".source-cache",
+            cache_dir=_shared_source_cache(output),
             workspace=output / "workspace",
         )
     except Exception as exc:
@@ -288,9 +300,7 @@ def run_deployment_agent(
 
         if decision.action == "record":
             valid_evidence = _successful_shell_events(history, decision.evidence_events)
-            valid_checks = not decision.verification_events or _successful_shell_events(
-                history, decision.verification_events
-            )
+            valid_checks = _successful_shell_events(history, decision.verification_events)
             if decision.deployed and (not valid_evidence or not valid_checks):
                 latest_feedback = {
                     "status": "record_rejected",
@@ -344,6 +354,7 @@ def run_deployment_agent(
             stdin_value=stdin_value,
             stdin_sensitive=stdin_sensitive,
             log_path=output / "actions" / f"{iteration:04d}.log",
+            sandbox=active_sandbox,
             on_event=lambda event, data, _iteration=iteration: history.append(
                 event, iteration=_iteration, **data
             ),

@@ -63,9 +63,18 @@ def _is_plan_command(event: dict) -> bool:
     return any("plan.md" in part for part in command)
 
 
+def _quote_runbook_arg(part: str, workspace_prefix: str) -> str:
+    if part == workspace_prefix:
+        return '"$WORKSPACE"'
+    if part.startswith(workspace_prefix + "/"):
+        return f'"$WORKSPACE"/{shlex.quote(part[len(workspace_prefix) + 1 :])}'
+    return shlex.quote(part)
+
+
 def _runbook_command(
     event: dict, run_dir: Path, stdin_name: str | None, inputs: dict[str, TaskInput]
 ) -> str | None:
+    workspace_prefix = str((run_dir / "workspace").resolve())
     directory = event.get("working_directory") or "."
     dir_path = Path(directory)
     if dir_path.is_absolute():
@@ -77,7 +86,10 @@ def _runbook_command(
         return None
     directory = str(dir_path)
     command = event.get("command") or []
-    if not command or any(str(run_dir) in part or "[REDACTED]" in part for part in command):
+    quoted_parts = [_quote_runbook_arg(part, workspace_prefix) for part in command]
+    if not command or any(
+        str(run_dir) in part or "[REDACTED]" in part for part in quoted_parts
+    ):
         return None
     prefix = ""
     if stdin_name:
@@ -89,7 +101,8 @@ def _runbook_command(
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
                 return None
             prefix = f'printf "%s\\n" "${variable}" | '
-    line = f'(cd "$WORKSPACE"/{shlex.quote(directory)} && {prefix}{shlex.join(command)})'
+    joined = " ".join(quoted_parts)
+    line = f'(cd "$WORKSPACE"/{shlex.quote(directory)} && {prefix}{joined})'
     return line if redact_secrets(line) == line else None
 
 
@@ -282,22 +295,23 @@ class RunHistory:
                 previous_record = component["sequence"]
                 continue
             evidence = set(component.get("evidence_events", []))
-            uncited = [
-                event["sequence"]
-                for event in shell_events.values()
-                if previous_record < event["sequence"] < component["sequence"]
-                and event.get("exit_code") == 0
-                and event.get("state_changing")
-                and event["sequence"] not in evidence
-                and not _is_plan_command(event)
-            ]
-            if uncited:
-                gaps.append(f"{component['component']} omits successful changes {uncited}")
             checks = set(component.get("verification_events", []))
-            actions = sorted(evidence - checks)
             if not checks <= evidence:
                 gaps.append(f"{component['component']} has verification outside its evidence")
-            if actions and checks and min(checks) <= max(actions):
+            # Deterministically include all successful state-changing commands in this window
+            # so workspace edits and repairs are never dropped when old events leave context.
+            actions = sorted(
+                {
+                    event["sequence"]
+                    for event in shell_events.values()
+                    if previous_record < event["sequence"] < component["sequence"]
+                    and event.get("exit_code") == 0
+                    and event.get("state_changing")
+                    and not _is_plan_command(event)
+                }
+                | (evidence - checks)
+            )
+            if actions and checks and max(checks) <= max(actions):
                 gaps.append(f"{component['component']} check predates its last action")
             for sequence in actions:
                 event = shell_events.get(sequence)
@@ -321,7 +335,8 @@ class RunHistory:
                 add_command(sequence, component["component"])
             if not checks:
                 gaps.append(f"{component['component']} has no recorded component check")
-            for sequence in sorted(checks):
+            post_checks = [seq for seq in sorted(checks) if not actions or seq > max(actions)]
+            for sequence in post_checks or sorted(checks):
                 if _is_plan_command(shell_events.get(sequence, {})):
                     continue
                 body.extend(_comment(f"Verify {component['component']} (event {sequence})"))

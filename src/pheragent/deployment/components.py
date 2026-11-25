@@ -33,6 +33,10 @@ The last two requests are reserved for finalization. With two requests left, do 
 shell command: record the current verified or not-deployed outcome. On the final request, finish
 if that outcome is recorded; otherwise record it so the generated report preserves the result."""
 
+_REFLECTION_INSTRUCTIONS = """Past reflections from earlier failed attempts on this task:
+Review past_reflections before acting. Avoid repeating the failed approaches diagnosed there
+and follow the revised plan."""
+
 
 @dataclass(slots=True)
 class TurnContext:
@@ -84,24 +88,30 @@ class PlanComponent(HarnessComponent):
         return _PLAN_INSTRUCTIONS
 
     def on_start(self, output: Path, history: RunHistory) -> None:
-        path = output / "plan.md"
-        _plan_text(path)
-        path.write_text(history.latest_plan(), encoding="utf-8")
+        workspace_plan = output / "workspace" / "plan.md"
+        artifact_plan = output / "plan.md"
+        workspace_plan.parent.mkdir(parents=True, exist_ok=True)
+        _plan_text(workspace_plan)
+        _plan_text(artifact_plan)
+        latest = history.latest_plan()
+        workspace_plan.write_text(latest, encoding="utf-8")
+        artifact_plan.write_text(latest, encoding="utf-8")
 
     def before_turn(self, ctx: TurnContext, payload: dict) -> None:
-        path = ctx.output / "plan.md"
+        path = ctx.output / "workspace" / "plan.md"
         payload["plan"] = {"path": str(path), "content": _plan_text(path)}
 
     def before_shell(self, ctx: TurnContext) -> None:
-        self._plan_before = _plan_text(ctx.output / "plan.md")
+        self._plan_before = _plan_text(ctx.output / "workspace" / "plan.md")
 
     def after_shell_logged(self, ctx: TurnContext) -> None:
-        path = ctx.output / "plan.md"
-        plan_after = _plan_text(path)
+        workspace_plan = ctx.output / "workspace" / "plan.md"
+        plan_after = _plan_text(workspace_plan)
         if plan_after != self._plan_before:
             _save_plan(
                 ctx.history,
-                path,
+                workspace_plan,
+                ctx.output / "plan.md",
                 plan_after,
                 iteration=ctx.iteration,
                 previous=self._plan_before,
@@ -145,7 +155,8 @@ class RepeatGuardComponent(HarnessComponent):
         self._counts[key] = self._counts.get(key, 0) + 1
         if self._counts[key] >= self.limit:
             result["repeat_limit"] = (
-                "This command produced the same result three times. Change the state or approach, "
+                f"This command produced the same result {self.limit} times. "
+                "Change the state or approach, "
                 "or record the affected component as not deployed and continue."
             )
 
@@ -172,6 +183,22 @@ class BudgetComponent(HarnessComponent):
                 "Final request: finish if the current outcome is recorded; otherwise record it. "
                 "Do not run another shell command."
             )
+
+
+class ReflectionComponent(HarnessComponent):
+    """Injects Reflexion notes from earlier failed training trials on the same task."""
+
+    name = "reflexion"
+
+    def __init__(self, reflections: Sequence[str]) -> None:
+        self.reflections = tuple(reflections)
+
+    def instructions(self) -> str:
+        return _REFLECTION_INSTRUCTIONS if self.reflections else ""
+
+    def before_turn(self, ctx: TurnContext, payload: dict) -> None:
+        if self.reflections:
+            payload["past_reflections"] = list(self.reflections)
 
 
 def default_components() -> tuple[HarnessComponent, ...]:
@@ -209,14 +236,21 @@ def build_instructions(base: str, components: Sequence[HarnessComponent]) -> str
 
 
 def _save_plan(
-    history: RunHistory, path: Path, content: str, *, iteration: int, previous: str
+    history: RunHistory,
+    workspace_path: Path,
+    artifact_path: Path,
+    content: str,
+    *,
+    iteration: int,
+    previous: str,
 ) -> None:
-    if path.is_symlink():
+    if workspace_path.is_symlink() or artifact_path.is_symlink():
         raise ValueError("plan.md must be a regular file")
     content = redact_secrets(content)
     if content != previous:
         history.append("plan_updated", iteration=iteration, source="shell", content=content)
-        path.write_text(content, encoding="utf-8")
+        workspace_path.write_text(content, encoding="utf-8")
+        artifact_path.write_text(content, encoding="utf-8")
 
 
 def _plan_text(path: Path) -> str:

@@ -26,7 +26,6 @@ class Target(StrictModel):
     type: Literal["shell", "kubernetes"]
     kubeconfig: Path | None = None
     context: str | None = None
-    sandbox: bool = False
 
     @model_validator(mode="after")
     def require_kubernetes_context(self) -> Target:
