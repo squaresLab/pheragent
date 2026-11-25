@@ -1,0 +1,24 @@
+name: train-phase2a-local
+model: gpt-5.6-terra
+trials: 3
+replay: true
+sandbox: true
+reflexion: true
+timeout: 1800
+tasks:
+  - name: uptime-kuma-docker
+    task: src/pheragent/evaluation/tasks/train/uptime-kuma-docker/task.yaml
+  - name: uptime-kuma-native
+    task: src/pheragent/evaluation/tasks/train/uptime-kuma-native/task.yaml
+  - name: caddy-native
+    task: src/pheragent/evaluation/tasks/train/caddy-native/task.yaml
+  - name: farmos-compose
+    task: src/pheragent/evaluation/tasks/train/farmos-compose/task.yaml
+  - name: moodle-compose
+    task: src/pheragent/evaluation/tasks/train/moodle-compose/task.yaml
+  - name: decidim-compose
+    task: src/pheragent/evaluation/tasks/train/decidim-compose/task.yaml
+  - name: paperless-ngx-compose
+    task: src/pheragent/evaluation/tasks/train/paperless-ngx-compose/task.yaml
+variants:
+  baseline: [plan, recent_history:10, repeat_guard:3, budget]

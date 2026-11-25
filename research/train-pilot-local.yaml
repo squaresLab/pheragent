@@ -1,0 +1,15 @@
+name: train-pilot-local
+model: gpt-5.6-terra
+trials: 1
+replay: true
+sandbox: true
+timeout: 1800
+tasks:
+  - name: podinfo-docker
+    task: src/pheragent/evaluation/tasks/train/podinfo-docker/task.yaml
+  - name: umami
+    task: src/pheragent/evaluation/tasks/train/umami/task.yaml
+  - name: podinfo-k8s-helm
+    task: src/pheragent/evaluation/tasks/train/podinfo-k8s-helm/task.yaml
+variants:
+  baseline: [plan, recent_history:10, repeat_guard:3, budget]
