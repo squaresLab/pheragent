@@ -22,4 +22,4 @@ constraints:
     - argocd
 budgets:
   max_cycles: 35
-  max_runtime_minutes: 20
+  max_runtime_minutes: 60

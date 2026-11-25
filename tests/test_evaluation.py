@@ -739,3 +739,37 @@ def test_run_suite_reflexion_retries_with_reflection_and_stops_on_success(tmp_pa
     assert (out_dir / "base__app__t1" / "reflection.txt").read_text(encoding="utf-8").strip() == (
         "Run ./install.sh before finishing."
     )
+
+
+def test_run_suite_skips_replay_on_failure_and_stops_gracefully_on_credit_exhausted(
+    tmp_path: Path, capsys
+) -> None:
+    from pheragent.deployment.llm import LLMError
+
+    task_dir = tmp_path / "credit-task"
+    repo_dir = task_dir / "app"
+    repo_dir.mkdir(parents=True)
+    (task_dir / "task.yaml").write_text(
+        "task:\n  objective: Deploy app\n  check: ['true']\n"
+        "sources:\n  repositories: ['app']\nenvironment:\n  type: shell\n",
+        encoding="utf-8",
+    )
+    suite_file = tmp_path / "suite.yaml"
+    suite_file.write_text(
+        f"name: credit-test\ntrials: 3\nreplay: true\nsandbox: false\nreflexion: true\n"
+        f"tasks:\n  - name: app\n    task: {task_dir / 'task.yaml'}\n"
+        f"variants:\n  base: [recent_history:5]\n",
+        encoding="utf-8",
+    )
+
+    def quota_error(_payload: dict, _iteration: int):
+        raise LLMError("HTTP 429: credit_balance_exhausted")
+
+    out_dir = tmp_path / "out-credit"
+    result = run_suite(suite_file, out_dir, decide=quota_error, sandbox=False)
+
+    # Stopped immediately after Trial 1 (did not run t2/t3), skipped replay, still wrote summary.
+    assert len(result.runs) == 1
+    assert result.runs[0].runbook_replay_pass is None
+    assert (out_dir / "suite-summary.md").is_file()
+    assert "suite stopped early: API credit balance exhausted" in capsys.readouterr().out

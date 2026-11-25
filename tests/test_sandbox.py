@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from pheragent.deployment.sandbox import Sandbox
+from pheragent.deployment.sandbox import Sandbox, _export_scoped_kubeconfig
 from pheragent.deployment.task import DeploymentTask
 from pheragent.evaluation.runner import EvalSuite
 
@@ -50,6 +50,24 @@ def test_sandbox_for_run_fails_loudly_when_bwrap_missing(
 ) -> None:
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     with pytest.raises(RuntimeError, match="bwrap is required"):
+        Sandbox.for_run(tmp_path / "workspace", _shell_task())
+
+
+def test_sandbox_for_run_fails_loudly_when_bwrap_preflight_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/bwrap")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            args=["bwrap"],
+            returncode=1,
+            stdout="",
+            stderr="bwrap: setting up uid map: Permission denied",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="setting up uid map"):
         Sandbox.for_run(tmp_path / "workspace", _shell_task())
 
 
@@ -121,14 +139,11 @@ def test_sandbox_scopes_explicit_multi_context_kubeconfig(tmp_path: Path) -> Non
             },
         }
     )
-    workspace = tmp_path / "run" / "workspace"
-    workspace.mkdir(parents=True)
+    scoped = _export_scoped_kubeconfig(k8s_task, tmp_path / "scoped.kubeconfig")
 
-    sb = Sandbox.for_run(workspace, k8s_task)
-
-    assert sb.kubeconfig is not None
-    assert sb.kubeconfig != multi_kubeconfig.resolve()
-    scoped_text = sb.kubeconfig.read_text(encoding="utf-8")
+    assert scoped is not None
+    assert scoped != multi_kubeconfig.resolve()
+    scoped_text = scoped.read_text(encoding="utf-8")
     assert "kind-eval" in scoped_text
     assert "eval-token" in scoped_text
     assert "prod-gke" not in scoped_text

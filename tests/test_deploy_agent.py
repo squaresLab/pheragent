@@ -888,3 +888,16 @@ def test_repeat_guard_warning_uses_configured_limit(tmp_path: Path) -> None:
     assert "repeat_limit" not in first_result
     guard.after_shell(ctx, decision, second_result, {})
     assert "2 times" in second_result["repeat_limit"]
+
+
+def test_read_only_recognizes_namespaced_kubectl_wait_rollout_and_compose_flags() -> None:
+    from pheragent.deployment.runtime import _read_only
+
+    assert _read_only(["kubectl", "-n", "argocd", "wait", "--for=condition=Available", "deploy/x"])
+    assert _read_only(
+        ["kubectl", "--context", "kind-eval", "-n", "argocd", "rollout", "status", "deploy/x"]
+    )
+    assert _read_only(["kubectl", "-n", "argocd", "get", "secret", "argocd-initial-admin-secret"])
+    assert _read_only(["docker", "compose", "-f", "a.yml", "-f", "b.yml", "ps", "--all"])
+    assert not _read_only(["kubectl", "-n", "argocd", "rollout", "restart", "deploy/x"])
+    assert not _read_only(["docker", "compose", "-f", "a.yml", "up", "-d"])

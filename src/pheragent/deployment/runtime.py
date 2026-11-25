@@ -69,6 +69,23 @@ _READ_VERBS = {
     "top",
     "validate",
     "version",
+    "wait",
+}
+_VALUE_FLAGS = {
+    "-n",
+    "--namespace",
+    "--context",
+    "--kube-context",
+    "--kubeconfig",
+    "-f",
+    "--file",
+    "-p",
+    "--project-name",
+    "--profile",
+    "-l",
+    "--selector",
+    "-o",
+    "--output",
 }
 _DESTRUCTIVE = {
     "cleanup",
@@ -267,6 +284,23 @@ def target_command(command: list[str], task: DeploymentTask) -> list[str]:
     return command
 
 
+def _subcommand_words(args: list[str]) -> list[str]:
+    """Return positional subcommand tokens, skipping flags and their values."""
+    words: list[str] = []
+    skip_next = False
+    for part in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if part in _VALUE_FLAGS:
+            skip_next = True
+            continue
+        if part.startswith("-"):
+            continue
+        words.append(part.casefold().replace("_", "-"))
+    return words
+
+
 def _read_only(command: list[str]) -> bool:
     executable = Path(command[0]).name
     if executable == "sed":
@@ -305,9 +339,11 @@ def _read_only(command: list[str]) -> bool:
         return True
     if executable in _READ_COMMANDS:
         return True
-    words = [part.casefold().replace("_", "-") for part in command[1:] if not part.startswith("-")]
+    words = _subcommand_words(command[1:])
     if executable == "git":
         return bool(words and words[0] in {"diff", "log", "rev-parse", "show", "status"})
+    if executable == "kubectl" and words[:1] == ["rollout"]:
+        return len(words) > 1 and words[1] in {"status", "history"}
     if executable == "docker" and words[:1] == ["compose"]:
         words = words[1:]
     if executable in {"aws", "az", "gcloud"}:

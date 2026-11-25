@@ -81,10 +81,15 @@ def run_suite(
 
     all_runs: list[RunMetrics] = []
     aggregates: list[AggregateMetrics] = []
+    stop_reason: str | None = None
 
     for variant_name, component_specs in suite.variants.items():
+        if stop_reason:
+            break
         variant_runs: list[RunMetrics] = []
         for task_spec, task_path in zip(suite.tasks, resolved_tasks, strict=True):
+            if stop_reason:
+                break
             task_split = _infer_split(task_path)
             setup = _resolve_script(task_spec.setup, task_path, "setup.sh")
             teardown = _resolve_script(task_spec.teardown, task_path, "teardown.sh")
@@ -116,7 +121,7 @@ def run_suite(
                     components = (*components, ReflectionComponent(reflections))
                 trial_failed = False
                 try:
-                    run_deployment_agent(
+                    report = run_deployment_agent(
                         task_path,
                         run_dir,
                         model=active_model,
@@ -125,10 +130,11 @@ def run_suite(
                         harness_components=components,
                         sandbox=active_sandbox,
                     )
+                    should_replay = active_replay and report.get("status") == "SUCCESS"
                     metrics = evaluate_run(
                         run_dir,
                         verify=True,
-                        replay=active_replay,
+                        replay=should_replay,
                         setup=setup,
                         teardown=teardown,
                         timeout=suite.timeout,
@@ -153,6 +159,13 @@ def run_suite(
                             )
                 variant_runs.append(metrics)
                 all_runs.append(metrics)
+                if _is_credit_exhausted(report):
+                    stop_reason = (
+                        f"API credit balance exhausted during {run_name}; "
+                        f"saved {len(all_runs)} completed run(s) to {root}"
+                    )
+                    print(f"suite stopped early: {stop_reason}", flush=True)
+                    break
                 if suite.reflexion:
                     if metrics.status == "SUCCESS" and metrics.check_pass is True:
                         break
@@ -165,7 +178,8 @@ def run_suite(
                         if note:
                             (run_dir / "reflection.txt").write_text(note + "\n", encoding="utf-8")
                             reflections.append(note)
-        aggregates.append(aggregate_runs(variant_runs, label=variant_name))
+        if variant_runs:
+            aggregates.append(aggregate_runs(variant_runs, label=variant_name))
 
     result = SuiteResult(
         suite_name=suite.name,
@@ -187,6 +201,13 @@ def run_suite(
     )
     (root / "suite-summary.md").write_text(summary, encoding="utf-8")
     return result
+
+
+def _is_credit_exhausted(report: dict) -> bool:
+    reason = str(report.get("reason") or "").casefold()
+    return report.get("status") == "FAILED" and any(
+        marker in reason for marker in ("credit_balance_exhausted", "insufficient_quota")
+    )
 
 
 def _infer_split(task_path: Path) -> str | None:

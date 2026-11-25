@@ -21,4 +21,4 @@ constraints:
     - podinfo
 budgets:
   max_cycles: 30
-  max_runtime_minutes: 15
+  max_runtime_minutes: 60

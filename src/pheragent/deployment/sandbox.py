@@ -109,11 +109,24 @@ class Sandbox:
         *,
         hide_paths: Sequence[Path] = (),
     ) -> Sandbox:
-        """Prepare ephemeral sandbox dirs and fail loudly if bwrap is unavailable."""
+        """Prepare ephemeral sandbox dirs and fail loudly if bwrap cannot run."""
         bwrap_bin = shutil.which("bwrap")
         if not bwrap_bin:
             raise RuntimeError(
                 "bwrap is required for sandboxed runs; install bubblewrap or pass --no-sandbox"
+            )
+        probe = subprocess.run(
+            [bwrap_bin, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout or f"exit {probe.returncode}").strip()
+            raise RuntimeError(
+                f"bwrap sandbox preflight failed ({detail}); run from a non-confined terminal "
+                "or pass --no-sandbox"
             )
         resolved_workspace = workspace.resolve()
         sandbox_root = resolved_workspace.parent / ".sandbox"

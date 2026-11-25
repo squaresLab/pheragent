@@ -12,4 +12,4 @@ environment:
   type: shell
 budgets:
   max_cycles: 45
-  max_runtime_minutes: 30
+  max_runtime_minutes: 60
