@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .episodes import sync_episodes
+from .insights import extract_insights
 from .metrics import aggregate_runs, compare_runs, evaluate_run
 from .report import render_aggregate, render_comparison, render_summary, write_evaluation
 from .runner import run_suite
@@ -19,6 +20,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_suite_cli(raw[1:])
     if raw and raw[0] == "episodes":
         return _episodes_cli(raw[1:])
+    if raw and raw[0] == "insights":
+        return _insights_cli(raw[1:])
 
     parser = argparse.ArgumentParser(
         prog="python -m pheragent.evaluation",
@@ -166,6 +169,47 @@ def _episodes_cli(argv: list[str]) -> int:
         else 0
     )
     print(f"appended {added} new episode(s); total {total} in {args.output}")
+    return 0
+
+
+def _insights_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m pheragent.evaluation insights",
+        description="Extract and update DevOps insights.md sequentially from train episodes.jsonl.",
+    )
+    parser.add_argument(
+        "episodes",
+        nargs="?",
+        type=Path,
+        default=Path(".pheragent/experience/episodes.jsonl"),
+        help="Input train episodes.jsonl file.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path(".pheragent/experience/insights.md"),
+        help="Output Markdown insights file.",
+    )
+    parser.add_argument("--model", default="gpt-5.6-terra", help="LLM model for extraction.")
+    parser.add_argument("--batch-size", type=int, default=4, help="Cross-task success batch size.")
+    parser.add_argument("--max-insights", type=int, default=25, help="Soft insight count target.")
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Ignore prior insights and state cursor and rebuild from scratch.",
+    )
+    args = parser.parse_args(argv)
+    insights, calls = extract_insights(
+        args.episodes,
+        args.output,
+        model=args.model,
+        batch_size=args.batch_size,
+        max_insights=args.max_insights,
+        rebuild=args.rebuild,
+    )
+    print(
+        f"completed {calls} extractor call(s); {len(insights)} active insight(s) in {args.output}"
+    )
     return 0
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -201,6 +202,26 @@ class ReflectionComponent(HarnessComponent):
             payload["past_reflections"] = list(self.reflections)
 
 
+class InsightsComponent(HarnessComponent):
+    """Injects distilled DevOps insights from an insights.md file into instructions."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.name = f"insights:{path}"
+
+    def instructions(self) -> str:
+        if not self.path.is_file():
+            raise FileNotFoundError(f"insights file not found: {self.path}")
+        rules = [
+            re.sub(r"^\s*-\s*(?:\[\d+\]\s*)?", "- ", line).strip()
+            for line in self.path.read_text(encoding="utf-8").splitlines()
+            if line.lstrip().startswith("- ")
+        ]
+        if not rules:
+            return ""
+        return "Learned DevOps insights (apply when relevant):\n" + "\n".join(rules)
+
+
 def default_components() -> tuple[HarnessComponent, ...]:
     """Return a fresh tuple of the default HerAgent harness components."""
     return (
@@ -224,6 +245,10 @@ def resolve_components(specs: Sequence[str]) -> tuple[HarnessComponent, ...]:
             resolved.append(RepeatGuardComponent(limit=int(arg) if arg else 3))
         elif name == "budget":
             resolved.append(BudgetComponent())
+        elif name == "insights":
+            if not arg:
+                raise ValueError("insights component requires a file path: insights:<path>")
+            resolved.append(InsightsComponent(Path(arg)))
         else:
             raise ValueError(f"unknown harness component: {raw}")
     return tuple(resolved)
