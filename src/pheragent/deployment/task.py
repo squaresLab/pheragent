@@ -88,13 +88,11 @@ class DeploymentTask(StrictModel):
 
 
 class Decision(StrictModel):
-    action: Literal["shell", "ask", "record", "finish"]
+    action: Literal["shell", "ask", "finish"]
     reason: str = Field(min_length=1)
     command: list[str] = Field(default_factory=list)
     working_directory: str | None = None
-    component: str | None = None
     deployed: bool | None = None
-    evidence_events: list[int] = Field(default_factory=list)
     verification_events: list[int] = Field(default_factory=list)
     human_action: str | None = None
     required_inputs: list[InputRequest] = Field(default_factory=list)
@@ -110,15 +108,4 @@ class Decision(StrictModel):
             names = [item.name for item in self.required_inputs]
             if len(names) != len(set(names)):
                 raise ValueError("required input names must be distinct")
-        if self.action == "record":
-            if not self.component or self.deployed is None:
-                raise ValueError("record action requires component and deployed")
-            if self.deployed is True and not self.evidence_events:
-                raise ValueError("deployed component requires evidence_events")
-            if self.verification_events and not set(self.verification_events) <= set(
-                self.evidence_events
-            ):
-                raise ValueError("verification_events must be included in evidence_events")
-            if self.deployed is False and not self.human_action:
-                raise ValueError("not deployed component requires human_action")
         return self

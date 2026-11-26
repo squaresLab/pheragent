@@ -23,8 +23,8 @@ from .task import Decision, DeploymentTask
 
 _BASE_INSTRUCTIONS = """You are a senior DevOps engineer progressively deploying a system.
 
-The task objective is authoritative. The context supplies source workspace paths and prior
-component records. Start by finding deployment entrypoints and observing the target.
+The task objective is authoritative. The context supplies source workspace paths and task
+constraints. Start by finding deployment entrypoints and observing the target.
 
 Make one decision per turn.
 CRITICAL: Output exactly ONE single JSON object representing your immediate next decision.
@@ -33,14 +33,9 @@ execution result before making the next decision.
 - shell: run one ordinary argv command such as ls, find, rg, wc, sed, git, docker, kubectl,
   helm, terraform, ansible, make, or a repository script. Commands are argv, not shell pipelines.
 - ask: request one atomic external value. Use a stable input name and mark secrets sensitive.
-- record: record one component or outcome as deployed or not deployed. A deployed record must
-  cite every successful shell event needed to reproduce the change, including file repairs.
-  Put actual post-install checks in verification_events and include them in evidence_events.
-  A not-deployed record must state the exact human action needed. A record is a checkpoint,
-  not a final report. Immediately after runtime evidence verifies or rules out an outcome, record
-  it before more investigation. Cite relevant shell event sequence numbers.
-- finish: use after no safe, independent deployment work remains and the current outcome has
-  been recorded.
+- finish: end the run once the deployment is verified or confirmed blocked. Set deployed=true
+  with verification_events citing the successful post-install verification shell event sequence
+  numbers; or set deployed=false with human_action stating the exact human step needed.
 
 Source inspection: use normal file commands. Locate root guidance and follow relevant links.
 Use ["wc", "-l", "file"] to learn a file's length and ["sed", "-n", "1,120p", "file"]
@@ -54,10 +49,9 @@ path inside it, such as repo-name/deploy, and defaults to the workspace root.
 Verification must use executable checks whose success directly proves the required runtime
 condition. A command that only lists or reports state is not proof merely because it exits zero;
 interpret its output and prefer a predicate that exits nonzero when the condition is absent.
-Before recording deployed, let transient starting, pending, or unknown states settle, verify each
-required component is ready, and verify intended user-visible or health behavior when available.
-For an aggregate outcome, verify every included component or record unverified components
-separately. One healthy endpoint does not prove that an aggregate system is deployed.
+Before finishing with deployed=true, let transient starting, pending, or unknown states settle,
+verify each required component is ready, and verify intended user-visible or health behavior when
+available. One healthy endpoint does not prove that an aggregate system is deployed.
 
 Complete the task's deliverables; repository guidance explains how but does not replace the
 task. Prefer repository-defined entrypoints. Preserve successful repairs as short reusable
@@ -67,14 +61,13 @@ the smallest source-defined rebuild, reconfiguration, or redeployment.
 A failed command is feedback. Diagnose it in the next turn, change the state or approach, and
 continue. Once evidence establishes the root cause, stop investigating and attempt the smallest
 safe source-supported repair. Make another observation only when one unresolved question could
-change the next action. Before recording an outcome as not deployed, check for an analogous
+change the next action. Before finishing with deployed=false, check for an analogous
 successful repair, then check sources for a local build, configuration, or deployment action,
 and attempt it when safe. Work is blocked only after an actual policy denial, missing required
 input, failed repair, or confirmed absence of a source-supported action. A local build using a
-repository-declared artifact name is not an external version-policy change. If one component
-cannot progress, record it as not deployed and continue independent work. Do not stop merely
-because one component is blocked. Unknown commands are permitted; destructive, host, cloud,
-target, namespace, secret, and public-boundary changes may require human approval."""
+repository-declared artifact name is not an external version-policy change. Unknown commands are
+permitted; destructive, host, cloud, target, namespace, secret, and public-boundary changes may
+require human approval."""
 
 
 def _restored_state(history: RunHistory) -> tuple[dict, dict, int]:
@@ -92,7 +85,7 @@ def _restored_state(history: RunHistory) -> tuple[dict, dict, int]:
                 "verification_events": event.get("verification_events", []),
                 "human_action": event.get("human_action"),
             }
-        elif event["event"] in {"shell_result", "input_result", "record_result"}:
+        elif event["event"] in {"shell_result", "input_result", "record_result", "finish_result"}:
             latest_feedback = event.get("result", {})
             if event["event"] == "shell_result":
                 latest_feedback = {**latest_feedback, "event_sequence": event["sequence"]}
@@ -110,15 +103,6 @@ def _successful_shell_events(history: RunHistory, sequences: list[int]) -> bool:
 
 def _component_report(components: dict[str, dict]) -> list[dict]:
     return [components[name] for name in sorted(components)]
-
-
-def _finished_status(components: dict[str, dict]) -> str:
-    deployed = [item for item in components.values() if item["deployed"]]
-    if not components:
-        return "FAILED"
-    if len(deployed) == len(components):
-        return "SUCCESS"
-    return "PARTIAL_SUCCESS" if deployed else "FAILED"
 
 
 def _shared_source_cache(output: Path) -> Path:
@@ -270,12 +254,7 @@ def run_deployment_agent(
             requests_left=requests_left,
             remaining_seconds=remaining_seconds,
         )
-        payload: dict = {
-            "task": task_context,
-            "recorded_components": {
-                name: component["deployed"] for name, component in components.items()
-            },
-        }
+        payload: dict = {"task": task_context}
         for component in active_components:
             component.before_turn(ctx, payload)
 
@@ -327,14 +306,51 @@ def run_deployment_agent(
             usage=call_usage,
         )
         if decision.action == "finish":
-            status, reason = _finished_status(components), decision.reason
+            deployed = bool(decision.deployed)
+            if deployed and not _successful_shell_events(history, decision.verification_events):
+                latest_feedback = {
+                    "status": "finish_rejected",
+                    "reason": "finish with deployed=true requires successful verification_events",
+                }
+                history.append("finish_result", iteration=iteration, result=latest_feedback)
+                console.step(
+                    iteration,
+                    task.budgets.max_cycles,
+                    "finish",
+                    "rejected: missing successful verification_events",
+                    ok=False,
+                    detail=latest_feedback["reason"],
+                )
+                continue
+            outcome = {
+                "name": "deployment",
+                "deployed": deployed,
+                "reason": decision.reason,
+                "evidence_events": decision.verification_events,
+                "verification_events": decision.verification_events,
+                "human_action": decision.human_action,
+            }
+            components["deployment"] = outcome
+            history.append(
+                "component_recorded",
+                iteration=iteration,
+                component="deployment",
+                deployed=deployed,
+                reason=decision.reason,
+                evidence_events=decision.verification_events,
+                verification_events=decision.verification_events,
+                human_action=decision.human_action,
+            )
+            history.append(
+                "finish_result", iteration=iteration, result={"status": "finished", **outcome}
+            )
+            status, reason = ("SUCCESS" if deployed else "FAILED"), decision.reason
             console.step(
                 iteration,
                 task.budgets.max_cycles,
                 "finish",
                 redact_secrets(decision.reason),
-                ok=status == "SUCCESS",
-                warn=status == "PARTIAL_SUCCESS",
+                ok=deployed,
             )
             break
 
@@ -371,53 +387,6 @@ def run_deployment_agent(
                 break
             latest_feedback = {"status": "inputs_provided", "inputs": provided}
             history.append("input_result", iteration=iteration, result=latest_feedback)
-            continue
-
-        if decision.action == "record":
-            valid_evidence = _successful_shell_events(history, decision.evidence_events)
-            valid_checks = _successful_shell_events(history, decision.verification_events)
-            if decision.deployed and (not valid_evidence or not valid_checks):
-                latest_feedback = {
-                    "status": "record_rejected",
-                    "reason": "deployed requires successful shell evidence and verification events",
-                }
-            else:
-                component = {
-                    "name": decision.component,
-                    "deployed": decision.deployed,
-                    "reason": decision.reason,
-                    "evidence_events": decision.evidence_events,
-                    "verification_events": decision.verification_events,
-                    "human_action": decision.human_action,
-                }
-                components[decision.component or ""] = component
-                history.append(
-                    "component_recorded",
-                    iteration=iteration,
-                    component=decision.component,
-                    deployed=decision.deployed,
-                    reason=decision.reason,
-                    evidence_events=decision.evidence_events,
-                    verification_events=decision.verification_events,
-                    human_action=decision.human_action,
-                )
-                latest_feedback = {"status": "recorded", **component}
-            history.append("record_result", iteration=iteration, result=latest_feedback)
-            rejected = latest_feedback.get("status") == "record_rejected"
-            record_label = (
-                f"{decision.component}: rejected"
-                if rejected
-                else f"{decision.component}: {'deployed' if decision.deployed else 'not deployed'}"
-            )
-            console.step(
-                iteration,
-                task.budgets.max_cycles,
-                "record",
-                redact_secrets(record_label),
-                ok=not rejected and bool(decision.deployed),
-                warn=not rejected and not decision.deployed,
-                detail=latest_feedback.get("reason") if rejected else None,
-            )
             continue
 
         stdin_value = None

@@ -158,20 +158,16 @@ def test_run_suite_keeps_stdout_pure_and_writes_ui_to_stderr(
                 Decision(action="shell", reason="Run installer", command=["sh", "app/install.sh"]),
                 {"total_tokens": 100},
             )
-        if iteration == 2:
-            seq = payload["recent_history"][-1]["result"]["event_sequence"]
-            return (
-                Decision(
-                    action="record",
-                    reason="Installed cleanly",
-                    component="app",
-                    deployed=True,
-                    evidence_events=[seq],
-                    verification_events=[seq],
-                ),
-                {"total_tokens": 50},
-            )
-        return Decision(action="finish", reason="Done"), {"total_tokens": 25}
+        seq = payload["recent_history"][-1]["result"]["event_sequence"]
+        return (
+            Decision(
+                action="finish",
+                reason="Installed cleanly",
+                deployed=True,
+                verification_events=[seq],
+            ),
+            {"total_tokens": 50},
+        )
 
     run_suite(suite_file, tmp_path / "out", decide=decide, sandbox=False)
     captured = capsys.readouterr()

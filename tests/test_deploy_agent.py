@@ -48,16 +48,19 @@ def test_plan_update_is_not_a_decision_field() -> None:
         _decision("finish", "done", plan_update="- [x] Deploy")
 
 
-def test_finish_decision_allows_undeployed_flags_without_record_fields() -> None:
+def test_finish_decision_schema_rejects_removed_record_action_and_fields() -> None:
     decision = _decision("finish", "budget exhausted", deployed=False)
     assert decision.action == "finish"
     assert decision.deployed is False
 
-    with pytest.raises(ValueError, match="not deployed component requires human_action"):
-        _decision("record", "component blocked", component="app", deployed=False)
+    with pytest.raises(ValueError, match="Input should be"):
+        _decision("record", "component blocked", deployed=False)
 
-    with pytest.raises(ValueError, match="deployed component requires evidence_events"):
-        _decision("record", "component deployed", component="app", deployed=True)
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        _decision("finish", "deployed", deployed=True, component="app")
+
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        _decision("finish", "deployed", deployed=True, evidence_events=[1])
 
 
 def test_llm_client_retries_a_malformed_parsed_response(monkeypatch) -> None:
@@ -404,8 +407,7 @@ def test_agent_deploys_verifies_and_records_a_component(tmp_path: Path) -> None:
     (source / "install.sh").chmod(0o755)
     task = tmp_path / "task.yaml"
     output = tmp_path / "run"
-    _task(task, source, max_cycles=4)
-    evidence: list[int] = []
+    _task(task, source, max_cycles=3)
 
     def decide(payload, iteration):
         if iteration == 1:
@@ -421,27 +423,21 @@ def test_agent_deploys_verifies_and_records_a_component(tmp_path: Path) -> None:
             ), {"requests": 1}
         if iteration == 2:
             assert payload["plan"]["content"] == ""
-            evidence.append(payload["recent_history"][-1]["result"]["event_sequence"])
             return _decision(
                 "shell",
                 "verify the installed artifact",
                 command=["test", "-f", "ready"],
                 working_directory="source",
             ), {"requests": 1}
-        if iteration == 3:
-            assert "Record the current outcome" in payload["finalization"]
-            evidence.append(payload["recent_history"][-1]["result"]["event_sequence"])
-            return _decision(
-                "record",
-                "the sample application is deployed",
-                component="sample-application",
-                deployed=True,
-                evidence_events=evidence,
-                verification_events=[evidence[-1]],
-            ), {"requests": 1}
         assert "Final request" in payload["finalization"]
         assert payload["plan"]["content"] == ""
-        return _decision("finish", "all discovered outcomes are deployed"), {"requests": 1}
+        check_seq = payload["recent_history"][-1]["result"]["event_sequence"]
+        return _decision(
+            "finish",
+            "the sample application is deployed",
+            deployed=True,
+            verification_events=[check_seq],
+        ), {"requests": 1}
 
     report = run_deployment_agent(task, output, execute=True, decide=decide)
 
@@ -499,17 +495,13 @@ def test_runbook_replays_a_recorded_repair_from_clean_sources(tmp_path: Path) ->
                 command=["test", "-f", "ready"],
                 working_directory="source",
             ), {}
-        if iteration == 5:
-            evidence.append(payload["recent_history"][-1]["result"]["event_sequence"])
-            return _decision(
-                "record",
-                "application is ready",
-                component="application",
-                deployed=True,
-                evidence_events=evidence,
-                verification_events=[evidence[-1]],
-            ), {}
-        return _decision("finish", "deployment complete"), {}
+        check_seq = payload["recent_history"][-1]["result"]["event_sequence"]
+        return _decision(
+            "finish",
+            "application is ready",
+            deployed=True,
+            verification_events=[check_seq],
+        ), {}
 
     report = run_deployment_agent(task, output, execute=True, decide=decide)
     assert report["status"] == "SUCCESS"
@@ -580,22 +572,18 @@ def test_agent_resumes_from_plan_and_recent_history(tmp_path: Path) -> None:
                 command=["test", "-f", "ready"],
                 working_directory="source",
             ), {}
-        if iteration == 4:
-            evidence.append(payload["recent_history"][-1]["result"]["event_sequence"])
-            return _decision(
-                "record",
-                "sample is deployed",
-                component="sample",
-                deployed=True,
-                evidence_events=evidence,
-                verification_events=[evidence[-1]],
-            ), {}
-        return _decision("finish", "deployment complete"), {}
+        check_seq = payload["recent_history"][-1]["result"]["event_sequence"]
+        return _decision(
+            "finish",
+            "sample is deployed",
+            deployed=True,
+            verification_events=[check_seq],
+        ), {}
 
     report = run_deployment_agent(task, output, execute=True, resume=True, decide=resume)
 
     assert report["status"] == "SUCCESS"
-    assert report["cycles"] == 5
+    assert report["cycles"] == 4
     assert len((output / "events.jsonl").read_text().splitlines()) > 1
 
 
@@ -810,60 +798,49 @@ def test_agent_runs_cleanly_with_ablated_components(tmp_path: Path) -> None:
     assert "Budget finalization" in req["instructions"]
 
 
-def test_deployed_record_requires_nonempty_verification_events(tmp_path: Path) -> None:
+def test_deployed_finish_requires_nonempty_verification_events(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "install.sh").write_text("#!/bin/sh\ntouch installed\n", encoding="utf-8")
     (source / "install.sh").chmod(0o755)
     task = tmp_path / "task.yaml"
-    _task(task, source, max_cycles=6)
+    _task(task, source, max_cycles=5)
     output = tmp_path / "verify-contract"
-    record_results: list[dict] = []
+    finish_results: list[dict] = []
 
     def decide(payload: dict, iteration: int):
         recent = payload.get("recent_history") or []
-        if recent and recent[-1]["decision"]["action"] == "record":
-            record_results.append(recent[-1]["result"])
+        if recent and recent[-1]["decision"]["action"] == "finish":
+            finish_results.append(recent[-1]["result"])
         if iteration == 1:
             return _decision(
                 "shell", "install", command=["./install.sh"], working_directory="source"
             ), {}
         if iteration == 2:
             # Install succeeded, but no verification_events provided -> must be rejected.
-            install_seq = recent[-1]["result"]["event_sequence"]
             return _decision(
-                "record",
+                "finish",
                 "claim deployed without check",
-                component="app",
                 deployed=True,
-                evidence_events=[install_seq],
                 verification_events=[],
             ), {}
         if iteration == 3:
             return _decision(
                 "shell", "verify", command=["test", "-f", "installed"], working_directory="source"
             ), {}
-        if iteration == 4:
-            seqs = [
-                turn["result"]["event_sequence"]
-                for turn in recent
-                if turn["decision"]["action"] == "shell"
-            ]
-            return _decision(
-                "record",
-                "deployed and verified",
-                component="app",
-                deployed=True,
-                evidence_events=seqs,
-                verification_events=[seqs[-1]],
-            ), {}
-        return _decision("finish", "done"), {}
+        check_seq = recent[-1]["result"]["event_sequence"]
+        return _decision(
+            "finish",
+            "deployed and verified",
+            deployed=True,
+            verification_events=[check_seq],
+        ), {}
 
     report = run_deployment_agent(task, output, execute=True, decide=decide)
 
-    assert record_results[0]["status"] == "record_rejected"
-    assert record_results[1]["status"] == "recorded"
+    assert finish_results[0]["status"] == "finish_rejected"
     assert report["status"] == "SUCCESS"
+    assert report["cycles"] == 4
     assert report["components"][0]["deployed"] is True
 
 

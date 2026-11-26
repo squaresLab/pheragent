@@ -143,7 +143,8 @@ class RunHistory:
                     "result": {"status": "not_recorded"},
                 }
             elif (
-                event["event"] in {"shell_result", "input_result", "record_result"}
+                event["event"]
+                in {"shell_result", "input_result", "record_result", "finish_result"}
                 and iteration in turns
             ):
                 turns[iteration]["result"] = {

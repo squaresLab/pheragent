@@ -420,7 +420,6 @@ def test_run_suite_ablation_and_zero_token_replay_on_local_fixture(tmp_path: Pat
                 }
             ), {"requests": 1, "input_tokens": 600, "output_tokens": 100, "total_tokens": 700}
         if iteration == 3:
-            # Find the two shell_result event sequences from events.jsonl if no recent_history.
             workspace = Path(payload["task"]["workspace"])
             events = [
                 json.loads(line)
@@ -429,20 +428,13 @@ def test_run_suite_ablation_and_zero_token_replay_on_local_fixture(tmp_path: Pat
             seqs = [e["sequence"] for e in events if e["event"] == "shell_result"]
             return Decision.model_validate(
                 {
-                    "action": "record",
+                    "action": "finish",
                     "reason": "clean-service verified",
-                    "component": "clean-service",
                     "deployed": True,
-                    "evidence_events": seqs,
                     "verification_events": [seqs[-1]],
                 }
             ), {"requests": 1, "input_tokens": 500, "output_tokens": 80, "total_tokens": 580}
-        return Decision.model_validate({"action": "finish", "reason": "done"}), {
-            "requests": 1,
-            "input_tokens": 400,
-            "output_tokens": 50,
-            "total_tokens": 450,
-        }
+        return Decision.model_validate({"action": "finish", "reason": "done"}), {}
 
     out_dir = tmp_path / "out"
     result = run_suite(suite_file, out_dir, decide=decide, sandbox=False)
@@ -552,19 +544,15 @@ def test_run_suite_auto_discovers_and_runs_setup_and_teardown_scripts(tmp_path: 
                     "working_directory": "app",
                 }
             ), {}
-        if iteration == 3:
-            seqs = [item["result"]["event_sequence"] for item in payload["recent_history"]]
-            return Decision.model_validate(
-                {
-                    "action": "record",
-                    "reason": "ok",
-                    "component": "app",
-                    "deployed": True,
-                    "evidence_events": seqs,
-                    "verification_events": [seqs[-1]],
-                }
-            ), {}
-        return Decision.model_validate({"action": "finish", "reason": "done"}), {}
+        seqs = [item["result"]["event_sequence"] for item in payload["recent_history"]]
+        return Decision.model_validate(
+            {
+                "action": "finish",
+                "reason": "ok",
+                "deployed": True,
+                "verification_events": [seqs[-1]],
+            }
+        ), {}
 
     result = run_suite(suite_file, tmp_path / "out", decide=decide, sandbox=False)
     assert result.runs[0].runbook_replay_pass is True
@@ -708,19 +696,15 @@ def test_run_suite_reflexion_retries_with_reflection_and_stops_on_success(tmp_pa
                     "working_directory": "app",
                 }
             ), {}
-        if iteration == 3:
-            seqs = [item["result"]["event_sequence"] for item in payload["recent_history"]]
-            return Decision.model_validate(
-                {
-                    "action": "record",
-                    "reason": "verified",
-                    "component": "app",
-                    "deployed": True,
-                    "evidence_events": seqs,
-                    "verification_events": [seqs[-1]],
-                }
-            ), {}
-        return Decision.model_validate({"action": "finish", "reason": "done"}), {}
+        seqs = [item["result"]["event_sequence"] for item in payload["recent_history"]]
+        return Decision.model_validate(
+            {
+                "action": "finish",
+                "reason": "verified",
+                "deployed": True,
+                "verification_events": [seqs[-1]],
+            }
+        ), {}
 
     out_dir = tmp_path / "out-reflex"
     result = run_suite(

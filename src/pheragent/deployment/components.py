@@ -30,9 +30,9 @@ The context supplies a sliding window of recent decisions with their results. Re
 a window, not the complete run record."""
 
 _BUDGET_INSTRUCTIONS = """Budget finalization:
-The last two requests are reserved for finalization. With two requests left, do not run another
-shell command: record the current verified or not-deployed outcome. On the final request, finish
-if that outcome is recorded; otherwise record it so the generated report preserves the result."""
+The final request is reserved for finalization. With one request left, do not run another shell
+command: emit finish with deployed=true and verification_events if verified, or deployed=false
+with the required human_action so the generated report preserves the result."""
 
 _REFLECTION_INSTRUCTIONS = """Past reflections from earlier failed attempts on this task:
 Review past_reflections before acting. Avoid repeating the failed approaches diagnosed there
@@ -158,7 +158,7 @@ class RepeatGuardComponent(HarnessComponent):
             result["repeat_limit"] = (
                 f"This command produced the same result {self.limit} times. "
                 "Change the state or approach, "
-                "or record the affected component as not deployed and continue."
+                "or finish with deployed=false and state the required human_action."
             )
 
 
@@ -175,14 +175,10 @@ class BudgetComponent(HarnessComponent):
             "requests": ctx.requests_left,
             "seconds": int(ctx.remaining_seconds),
         }
-        if ctx.requests_left == 2:
+        if ctx.requests_left == 1:
             payload["finalization"] = (
-                "Record the current outcome now. Do not run another shell command."
-            )
-        elif ctx.requests_left == 1:
-            payload["finalization"] = (
-                "Final request: finish if the current outcome is recorded; otherwise record it. "
-                "Do not run another shell command."
+                "Final request: emit finish now with deployed=true and verification_events "
+                "or deployed=false and human_action. Do not run another shell command."
             )
 
 
