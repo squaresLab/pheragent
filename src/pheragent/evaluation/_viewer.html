@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HerAgent Trajectory Viewer</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --bg-sub: #f5f5f7;
+    --bg-card: #ffffff;
+    --border: #e5e5ea;
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --accent: #0071e3;
+    --accent-soft: rgba(0, 113, 227, 0.1);
+    --ok: #1f883d;
+    --ok-soft: rgba(31, 136, 61, 0.12);
+    --warn: #b25e09;
+    --warn-soft: rgba(178, 94, 9, 0.12);
+    --err: #cf222e;
+    --err-soft: rgba(207, 34, 46, 0.12);
+    --purple: #6f42c1;
+    --purple-soft: rgba(111, 66, 193, 0.12);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161618;
+      --bg-sub: #1e1e21;
+      --bg-card: #242428;
+      --border: #323238;
+      --text: #f5f5f7;
+      --muted: #a1a1a6;
+      --accent: #4da3ff;
+      --accent-soft: rgba(77, 163, 255, 0.16);
+      --ok: #3fb950;
+      --ok-soft: rgba(63, 185, 80, 0.16);
+      --warn: #e3b341;
+      --warn-soft: rgba(227, 179, 65, 0.16);
+      --err: #f85149;
+      --err-soft: rgba(248, 81, 73, 0.16);
+      --purple: #bc8cff;
+      --purple-soft: rgba(188, 140, 255, 0.16);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.45; }
+  .layout { display: grid; grid-template-columns: 310px 1fr; height: 100vh; overflow: hidden; }
+  .sidebar { background: var(--bg-sub); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; }
+  .side-head { padding: 14px 14px 10px; border-bottom: 1px solid var(--border); }
+  .brand { font-weight: 600; font-size: 14px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+  .brand small { color: var(--muted); font-weight: 400; font-size: 11px; }
+  input.search { width: 100%; padding: 6px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); color: var(--text); font-size: 12px; outline: none; }
+  input.search:focus { border-color: var(--accent); }
+  .chips { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--border); background: var(--bg); color: var(--muted); border-radius: 999px; padding: 2px 9px; font-size: 11px; cursor: pointer; }
+  .chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .run-list { overflow-y: auto; flex: 1; padding: 8px; }
+  .suite-group { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 10px 6px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .run-item { padding: 8px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 3px; border: 1px solid transparent; }
+  .run-item:hover { background: var(--bg); }
+  .run-item.active { background: var(--bg); border-color: var(--accent); }
+  .run-title { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12.5px; }
+  .run-title span.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .run-meta { color: var(--muted); font-size: 11px; margin-top: 2px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .side-foot { padding: 10px 14px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
+  .btn { border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 6px; padding: 4px 9px; font-size: 11.5px; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); color: var(--accent); }
+  .main { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .main-head { padding: 14px 20px 12px; border-bottom: 1px solid var(--border); background: var(--bg); }
+  .head-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .head-top h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  .head-sub { color: var(--muted); font-size: 11.5px; margin-top: 3px; word-break: break-all; }
+  .objective { margin-top: 8px; padding: 7px 10px; background: var(--bg-sub); border-radius: 7px; font-size: 12px; color: var(--text); }
+  .stats { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+  .stat { background: var(--bg-sub); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; }
+  .stat .k { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+  .stat .v { font-size: 13px; font-weight: 600; }
+  .tabs { display: flex; gap: 4px; padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--bg); }
+  .tab { border: none; background: none; color: var(--muted); padding: 9px 12px; font-size: 12.5px; font-weight: 500; cursor: pointer; border-bottom: 2px solid transparent; }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+  .tab:disabled { opacity: 0.4; cursor: default; }
+  .content { flex: 1; overflow-y: auto; padding: 14px 20px 40px; }
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .step { border: 1px solid var(--border); border-radius: 9px; background: var(--bg-card); margin-bottom: 8px; overflow: hidden; }
+  .step.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
+  .step-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer; user-select: none; }
+  .step-head:hover { background: var(--bg-sub); }
+  .cycle { font-family: var(--mono); font-size: 11px; color: var(--muted); min-width: 30px; }
+  .glyph { font-weight: 700; min-width: 14px; text-align: center; }
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .err { color: var(--err); }
+  .badge { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 5px; font-family: var(--mono); white-space: nowrap; }
+  .b-ok { background: var(--ok-soft); color: var(--ok); }
+  .b-err { background: var(--err-soft); color: var(--err); }
+  .b-warn { background: var(--warn-soft); color: var(--warn); }
+  .b-info { background: var(--accent-soft); color: var(--accent); }
+  .b-doc { background: var(--purple-soft); color: var(--purple); }
+  .b-dim { background: var(--bg-sub); color: var(--muted); border: 1px solid var(--border); }
+  .reason { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+  .step-right { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; font-family: var(--mono); }
+  .step-body { border-top: 1px solid var(--border); padding: 10px 12px; background: var(--bg-sub); display: none; }
+  .step.open .step-body { display: block; }
+  .cmd { font-family: var(--mono); font-size: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; overflow-x: auto; margin-bottom: 8px; white-space: pre-wrap; word-break: break-word; }
+  pre.out { font-family: var(--mono); font-size: 11.5px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 9px 10px; margin: 0; max-height: 360px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .meta-line { font-size: 11px; color: var(--muted); margin-top: 6px; font-family: var(--mono); }
+  .ctx-box { margin-top: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
+  .ctx-box summary { padding: 6px 9px; cursor: pointer; font-size: 11.5px; font-weight: 600; color: var(--accent); user-select: none; list-style: none; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ctx-box summary::-webkit-details-marker { display: none; }
+  .ctx-pills { display: flex; gap: 5px; flex-wrap: wrap; font-weight: 400; }
+  .ctx-payload { border-top: 1px solid var(--border); padding: 8px; }
+  .empty { color: var(--muted); padding: 32px; text-align: center; }
+  .kbd { font-family: var(--mono); font-size: 10.5px; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; background: var(--bg-sub); }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-head">
+      <div class="brand">
+        <span>HerAgent Trajectories</span>
+        <small id="runCount"></small>
+      </div>
+      <input class="search" id="search" placeholder="Filter task, suite, model… (/)">
+      <div class="chips" id="statusFilter">
+        <button class="chip active" data-f="all">All</button>
+        <button class="chip" data-f="pass">Verified Pass</button>
+        <button class="chip" data-f="fail">Fail / Incomplete</button>
+      </div>
+    </div>
+    <div class="run-list" id="runList"></div>
+    <div class="side-foot">
+      <span><span class="kbd">j</span>/<span class="kbd">k</span> steps · <span class="kbd">Space</span> open</span>
+      <label class="btn" title="Load a standalone events.jsonl file">
+        Open JSONL
+        <input type="file" id="fileInput" accept=".jsonl,.json" hidden>
+      </label>
+    </div>
+  </aside>
+  <main class="main" id="main">
+    <div class="empty">Select a trajectory from the sidebar.</div>
+  </main>
+</div>
+
+<script id="runs-data" type="application/json">__PHERAGENT_RUNS_JSON__</script>
+<script>
+const RUNS = JSON.parse(document.getElementById("runs-data").textContent || "[]");
+let activeRun = RUNS[0] || null;
+let statusFilter = "all";
+let stepFilter = "all";
+let activeTab = "timeline";
+let selectedStepIdx = 0;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+const fmtNum = (n) => Number(n || 0).toLocaleString();
+const fmtDur = (s) => {
+  if (s == null) return "";
+  if (s < 10) return s.toFixed(1) + "s";
+  const t = Math.round(s);
+  return t < 60 ? t + "s" : Math.floor(t / 60) + "m " + String(t % 60).padStart(2, "0") + "s";
+};
+const isVerifiedPass = (r) => r.status === "SUCCESS" && r.check_pass === true;
+const statusGlyph = (r) => isVerifiedPass(r) ? ["✓", "ok"] : r.status === "SUCCESS" ? ["▲", "warn"] : ["✗", "err"];
+
+function filteredRuns() {
+  const q = $("search").value.trim().toLowerCase();
+  return RUNS.filter((r) => {
+    if (statusFilter === "pass" && !isVerifiedPass(r)) return false;
+    if (statusFilter === "fail" && isVerifiedPass(r)) return false;
+    if (!q) return true;
+    return [r.task, r.suite, r.variant, r.model, r.name, r.status].join(" ").toLowerCase().includes(q);
+  });
+}
+
+function renderSidebar() {
+  const list = filteredRuns();
+  $("runCount").textContent = `${list.length}/${RUNS.length}`;
+  if (!list.length) {
+    $("runList").innerHTML = '<div class="empty">No matching runs.</div>';
+    return;
+  }
+  const bySuite = new Map();
+  for (const r of list) {
+    const key = r.suite || "Runs";
+    if (!bySuite.has(key)) bySuite.set(key, []);
+    bySuite.get(key).push(r);
+  }
+  let html = "";
+  for (const [suite, items] of bySuite) {
+    html += `<div class="suite-group" title="${esc(suite)}">${esc(suite)}</div>`;
+    for (const r of items) {
+      const [g, cls] = statusGlyph(r);
+      const isAct = activeRun && activeRun.id === r.id;
+      const chk = r.check_pass === true ? "chk:✓" : r.check_pass === false ? "chk:✗" : "";
+      const rep = r.replay_pass === true ? "rep:✓" : r.replay_pass === false ? "rep:✗" : "";
+      html += `<div class="run-item ${isAct ? "active" : ""}" data-id="${esc(r.id)}">
+        <div class="run-title">
+          <span class="glyph ${cls}">${g}</span>
+          <span class="name" title="${esc(r.name)}">${esc(r.task)}${r.trial ? " · " + esc(r.trial) : ""}</span>
+        </div>
+        <div class="run-meta">
+          <span>${r.cycles}c</span>
+          <span>${fmtNum(r.total_tokens)} tok</span>
+          ${chk ? `<span>${chk}</span>` : ""}
+          ${rep ? `<span>${rep}</span>` : ""}
+        </div>
+      </div>`;
+    }
+  }
+  $("runList").innerHTML = html;
+  $("runList").querySelectorAll(".run-item").forEach((el) => {
+    el.onclick = () => {
+      activeRun = RUNS.find((r) => r.id === el.dataset.id) || null;
+      activeTab = "timeline";
+      stepFilter = "all";
+      selectedStepIdx = 0;
+      renderSidebar();
+      renderMain();
+    };
+  });
+}
+
+function visibleSteps(run) {
+  return (run.steps || []).filter((s) => {
+    if (stepFilter === "fail") return !s.ok;
+    if (stepFilter === "doc") return s.doc_read;
+    if (stepFilter === "mutate") return s.state_changing;
+    return true;
+  });
+}
+
+function renderMain() {
+  const r = activeRun;
+  if (!r) { $("main").innerHTML = '<div class="empty">Select a trajectory from the sidebar.</div>'; return; }
+  const docPct = r.total_tokens ? Math.round((100 * r.doc_read_tokens) / r.total_tokens) : 0;
+  const chkBadge = r.check_pass === true ? '<span class="badge b-ok">Check PASS</span>'
+    : r.check_pass === false ? '<span class="badge b-err">Check FAIL</span>'
+    : '<span class="badge b-dim">Check N/A</span>';
+  const repBadge = r.replay_pass === true ? '<span class="badge b-ok">Replay PASS</span>'
+    : r.replay_pass === false ? '<span class="badge b-err">Replay FAIL</span>'
+    : '<span class="badge b-dim">Replay SKIP</span>';
+  const statusCls = r.status === "SUCCESS" ? "b-ok" : r.status === "PARTIAL_SUCCESS" ? "b-warn" : "b-err";
+
+  $("main").innerHTML = `
+    <div class="main-head">
+      <div class="head-top">
+        <div>
+          <h1>${esc(r.task)} ${r.trial ? `<span style="color:var(--muted);font-weight:400">${esc(r.trial)}</span>` : ""}</h1>
+          <div class="head-sub">${esc(r.model || "unknown model")} · ${esc(r.variant || "default")} · ${esc(r.path)}</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <span class="badge ${statusCls}">${esc(r.status)}</span>
+          ${chkBadge}
+          ${repBadge}
+        </div>
+      </div>
+      ${r.objective ? `<div class="objective">${esc(r.objective)}</div>` : ""}
+      <div class="stats">
+        <div class="stat"><div class="k">Cycles</div><div class="v">${r.cycles}</div></div>
+        <div class="stat"><div class="k">Duration</div><div class="v">${fmtDur(r.duration_seconds)}</div></div>
+        <div class="stat"><div class="k">Tokens</div><div class="v">${fmtNum(r.total_tokens)}</div></div>
+        <div class="stat"><div class="k">Doc Reads</div><div class="v">${r.doc_read_turns} (${docPct}% tok)</div></div>
+        <div class="stat"><div class="k">Truncated (&gt;1.2k)</div><div class="v">${r.truncated_turns}</div></div>
+        <div class="stat"><div class="k">Duplicate Cmds</div><div class="v">${r.duplicate_turns}</div></div>
+      </div>
+    </div>
+    <div class="tabs">
+      <button class="tab ${activeTab === "timeline" ? "active" : ""}" data-t="timeline">Timeline (${r.steps.length})</button>
+      <button class="tab ${activeTab === "instructions" ? "active" : ""}" data-t="instructions" ${r.instructions ? "" : "disabled"}>System Prompt</button>
+      <button class="tab ${activeTab === "plan" ? "active" : ""}" data-t="plan" ${r.plan ? "" : "disabled"}>plan.md</button>
+      <button class="tab ${activeTab === "runbook" ? "active" : ""}" data-t="runbook" ${r.runbook ? "" : "disabled"}>runbook.sh</button>
+      <button class="tab ${activeTab === "diff" ? "active" : ""}" data-t="diff" ${r.diff ? "" : "disabled"}>workspace.diff</button>
+      <button class="tab ${activeTab === "reflection" ? "active" : ""}" data-t="reflection" ${r.reflection ? "" : "disabled"}>reflection.txt</button>
+    </div>
+    <div class="content" id="tabContent"></div>
+  `;
+  $("main").querySelectorAll(".tab").forEach((b) => {
+    b.onclick = () => { activeTab = b.dataset.t; renderMain(); };
+  });
+  renderTab();
+}
+
+function renderTab() {
+  const r = activeRun;
+  const box = $("tabContent");
+  if (activeTab !== "timeline") {
+    const text = r[activeTab] || "";
+    box.innerHTML = text ? `<pre class="out" style="max-height:none">${esc(text)}</pre>` : '<div class="empty">Empty.</div>';
+    return;
+  }
+  const steps = visibleSteps(r);
+  selectedStepIdx = Math.min(selectedStepIdx, Math.max(0, steps.length - 1));
+  let html = `<div class="toolbar">
+    <div class="chips" id="stepFilterBar">
+      ${[["all","All steps"],["fail","Failures"],["doc","Doc reads"],["mutate","State changes"]]
+        .map(([k, lbl]) => `<button class="chip ${stepFilter === k ? "active" : ""}" data-sf="${k}">${lbl}</button>`).join("")}
+    </div>
+    <div style="display:flex;gap:6px">
+      <button class="btn" id="expandAll">Expand all</button>
+      <button class="btn" id="collapseAll">Collapse all</button>
+    </div>
+  </div>`;
+
+  if (!steps.length) {
+    html += '<div class="empty">No steps match this filter.</div>';
+  }
+  steps.forEach((s, idx) => {
+    const g = s.ok ? "✓" : "✗";
+    const gcls = s.ok ? "ok" : "err";
+    const badges = [`<span class="badge b-dim">${esc(s.action)}</span>`];
+    if (s.doc_read) badges.push('<span class="badge b-doc">DOC-READ</span>');
+    if (s.state_changing) badges.push('<span class="badge b-info">MUTATE</span>');
+    if (s.truncated) badges.push('<span class="badge b-warn">TRUNC</span>');
+    if (s.duplicate) badges.push('<span class="badge b-warn">DUP</span>');
+    if (s.action === "shell" && !s.ok && s.exit_code != null) badges.push(`<span class="badge b-err">exit ${s.exit_code}</span>`);
+    const openByDefault = !s.ok;
+    const summary = s.action === "record"
+      ? `${s.component}: ${s.deployed ? "deployed" : "not deployed"} — ${s.reason}`
+      : (s.reason || s.command || "");
+
+    let body = `<div style="margin-bottom:8px;font-size:12px"><strong>Reason:</strong> ${esc(s.reason)}</div>`;
+    if (s.command) {
+      body += `<div class="cmd">$ ${esc(s.command)}</div>`;
+    }
+    if (s.stdout) body += `<pre class="out">${esc(s.stdout)}</pre>`;
+    if (s.stderr) body += `<pre class="out" style="margin-top:6px;border-color:var(--err)">${esc(s.stderr)}</pre>`;
+    if (s.action === "record") {
+      body += `<div class="meta-line">evidence_events=${JSON.stringify(s.evidence_events)} · verification_events=${JSON.stringify(s.verification_events)}</div>`;
+    }
+    const metaParts = [];
+    if (s.sequence != null) metaParts.push(`event #${s.sequence}`);
+    if (s.working_directory && s.working_directory !== ".") metaParts.push(`cwd=${s.working_directory}`);
+    if (s.output_characters) metaParts.push(`${fmtNum(s.output_characters)} chars`);
+    if (s.output_log) metaParts.push(`log: ${s.output_log}`);
+    if (metaParts.length) body += `<div class="meta-line">${esc(metaParts.join(" · "))}</div>`;
+    if (s.payload) {
+      const budget = s.context_budget || {};
+      const totalEst = budget.total || 0;
+      const pills = Object.entries(budget)
+        .filter(([k, v]) => k !== "total" && v > 0)
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, v]) => `<span class="badge b-dim">${esc(k)}: ~${fmtNum(v)}t</span>`)
+        .join("");
+      body += `<details class="ctx-box" data-step-idx="${idx}">
+        <summary>
+          <span>▸ Model Input (payload · ~${fmtNum(totalEst)} est. tok)</span>
+          <span class="ctx-pills">${pills}</span>
+        </summary>
+        <div class="ctx-payload"></div>
+      </details>`;
+    }
+
+    html += `<div class="step ${openByDefault ? "open" : ""} ${idx === selectedStepIdx ? "selected" : ""}" data-idx="${idx}">
+      <div class="step-head">
+        <span class="cycle">#${String(s.iteration).padStart(2, "0")}</span>
+        <span class="glyph ${gcls}">${g}</span>
+        ${badges.join("")}
+        <span class="reason" title="${esc(summary)}">${esc(summary)}</span>
+        <span class="step-right">
+          ${s.duration_seconds != null ? `<span>${fmtDur(s.duration_seconds)}</span>` : ""}
+          ${s.tokens ? `<span>${fmtNum(s.tokens)}t</span>` : ""}
+        </span>
+      </div>
+      <div class="step-body">${body}</div>
+    </div>`;
+  });
+
+  box.innerHTML = html;
+  box.querySelectorAll("#stepFilterBar .chip").forEach((b) => {
+    b.onclick = () => { stepFilter = b.dataset.sf; selectedStepIdx = 0; renderTab(); };
+  });
+  $("expandAll").onclick = () => box.querySelectorAll(".step").forEach((e) => e.classList.add("open"));
+  $("collapseAll").onclick = () => box.querySelectorAll(".step").forEach((e) => e.classList.remove("open"));
+  box.querySelectorAll(".step").forEach((el) => {
+    el.querySelector(".step-head").onclick = () => {
+      selectedStepIdx = Number(el.dataset.idx);
+      el.classList.toggle("open");
+      box.querySelectorAll(".step").forEach((s) => s.classList.toggle("selected", s === el));
+    };
+  });
+  box.querySelectorAll(".ctx-box").forEach((det) => {
+    det.addEventListener("toggle", () => {
+      if (!det.open) return;
+      const host = det.querySelector(".ctx-payload");
+      if (host.dataset.rendered) return;
+      const step = steps[Number(det.dataset.stepIdx)];
+      host.innerHTML = `<pre class="out" style="max-height:420px">${esc(JSON.stringify(step.payload, null, 2))}</pre>`;
+      host.dataset.rendered = "1";
+    });
+  });
+}
+
+$("search").oninput = renderSidebar;
+$("statusFilter").querySelectorAll(".chip").forEach((b) => {
+  b.onclick = () => {
+    statusFilter = b.dataset.f;
+    $("statusFilter").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === b));
+    renderSidebar();
+  };
+});
+
+document.addEventListener("keydown", (e) => {
+  if (document.activeElement === $("search")) {
+    if (e.key === "Escape") $("search").blur();
+    return;
+  }
+  if (e.key === "/") { e.preventDefault(); $("search").focus(); return; }
+  if (activeTab !== "timeline") return;
+  const steps = Array.from(document.querySelectorAll("#tabContent .step"));
+  if (!steps.length) return;
+  if (e.key === "j" || e.key === "ArrowDown") {
+    e.preventDefault();
+    selectedStepIdx = Math.min(steps.length - 1, selectedStepIdx + 1);
+    steps.forEach((s, i) => s.classList.toggle("selected", i === selectedStepIdx));
+    steps[selectedStepIdx].scrollIntoView({ block: "nearest" });
+  } else if (e.key === "k" || e.key === "ArrowUp") {
+    e.preventDefault();
+    selectedStepIdx = Math.max(0, selectedStepIdx - 1);
+    steps.forEach((s, i) => s.classList.toggle("selected", i === selectedStepIdx));
+    steps[selectedStepIdx].scrollIntoView({ block: "nearest" });
+  } else if (e.key === " " || e.key === "Enter") {
+    e.preventDefault();
+    steps[selectedStepIdx].classList.toggle("open");
+  }
+});
+
+$("fileInput").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const text = await file.text();
+  const events = text.split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  const reqs = new Map(), decs = new Map(), res = new Map();
+  let model = "", instructions = "", status = "INCOMPLETE", totalTok = 0;
+  for (const ev of events) {
+    if (ev.event === "run_started") model = ev.model || "";
+    if (ev.event === "model_request" && ev.iteration != null) {
+      reqs.set(ev.iteration, ev);
+      if (!instructions && ev.instructions) instructions = ev.instructions;
+    }
+    if (ev.event === "decision" && ev.iteration != null) decs.set(ev.iteration, ev);
+    if (["shell_result","record_result","finish_result","input_result","model_error"].includes(ev.event) && ev.iteration != null) res.set(ev.iteration, ev);
+    if (ev.event === "stop" && ev.result) status = ev.result.status || status;
+  }
+  const iters = Array.from(new Set([...reqs.keys(), ...decs.keys(), ...res.keys()])).sort((a, b) => a - b);
+  const steps = iters.map((it) => {
+    const req = (reqs.get(it) || {}).payload || null;
+    const d = (decs.get(it) || {}).value || {};
+    const tok = ((decs.get(it) || {}).usage || {}).total_tokens || 0;
+    totalTok += tok;
+    const r = res.get(it) || {};
+    const ex = ((r.result || {}).execution) || {};
+    const cmd = Array.isArray(r.command) ? r.command.join(" ") : Array.isArray(d.command) ? d.command.join(" ") : "";
+    const budget = req ? Object.fromEntries(Object.entries(req).map(([k, v]) => [k, Math.ceil(JSON.stringify(v).length / 4)])) : null;
+    if (budget && instructions) budget.instructions = Math.ceil(instructions.length / 4);
+    if (budget) budget.total = Object.values(budget).reduce((a, b) => a + b, 0);
+    return {
+      iteration: it, action: d.action || (r.event === "model_error" ? "error" : "unknown"),
+      reason: d.reason || r.reason || "", tokens: tok, command: cmd,
+      ok: r.event === "shell_result" ? (r.result || {}).status === "succeeded" : r.event !== "model_error",
+      exit_code: ex.exit_code, duration_seconds: ex.duration_seconds,
+      stdout: ex.stdout || "", stderr: ex.stderr || (r.event === "model_error" ? r.reason : ""),
+      state_changing: !!r.state_changing, doc_read: false, truncated: !!ex.output_truncated,
+      duplicate: false, sequence: r.sequence, output_characters: ex.output_characters || 0,
+      component: d.component || "", deployed: !!d.deployed,
+      ...(req ? { payload: req, context_budget: budget } : {}),
+    };
+  });
+  const adhoc = {
+    id: "adhoc:" + file.name + ":" + Date.now(), name: file.name, suite: "Opened File",
+    task: file.name, trial: "", variant: "local", model, path: file.name, objective: "",
+    status, check_pass: null, replay_pass: null, cycles: steps.length, duration_seconds: 0,
+    total_tokens: totalTok, doc_read_turns: 0, doc_read_tokens: 0, truncated_turns: 0,
+    duplicate_turns: 0, steps, instructions, plan: "", runbook: "", diff: "", reflection: "",
+  };
+  RUNS.unshift(adhoc);
+  activeRun = adhoc;
+  activeTab = "timeline";
+  renderSidebar();
+  renderMain();
+};
+
+renderSidebar();
+renderMain();
+</script>
+</body>
+</html>

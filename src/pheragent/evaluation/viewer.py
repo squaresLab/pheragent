@@ -59,6 +59,22 @@ def _clip_output(text: str) -> str:
     return f"{text[:half]}\n\n... [{omitted:,} chars omitted in viewer] ...\n\n{text[-half:]}"
 
 
+def _est_tokens(value: object) -> int:
+    # ponytail: ~4 chars/token heuristic; swap for tiktoken only if exact billing counts are needed
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return (len(text) + 3) // 4 if text else 0
+
+
+def _context_budget(instructions: str, payload: dict) -> dict[str, int]:
+    budget: dict[str, int] = {}
+    if instructions:
+        budget["instructions"] = _est_tokens(instructions)
+    for key, value in payload.items():
+        budget[str(key)] = _est_tokens(value)
+    budget["total"] = sum(budget.values())
+    return budget
+
+
 def _parse_run_identity(run_dir: Path, root: Path) -> dict[str, str]:
     name = run_dir.name
     parts = name.split("__")
@@ -98,8 +114,10 @@ def load_trajectory(run_dir: Path, *, root: Path | None = None) -> dict:
     task_json = _read_json(run_dir / "task.json")
     identity = _parse_run_identity(run_dir, base)
 
+    requests_by_iter: dict[int, dict] = {}
     decisions: dict[int, dict] = {}
     results_by_iter: dict[int, dict] = {}
+    instructions = ""
     model = report.get("model") or metrics.get("model") or ""
     started_at = ""
     for event in events:
@@ -107,6 +125,10 @@ def load_trajectory(run_dir: Path, *, root: Path | None = None) -> dict:
         if kind == "run_started":
             model = model or str(event.get("model") or "")
             started_at = str(event.get("timestamp") or "")
+        elif kind == "model_request" and "iteration" in event:
+            requests_by_iter[int(event["iteration"])] = event
+            if not instructions and event.get("instructions"):
+                instructions = str(event["instructions"])
         elif kind == "decision" and "iteration" in event:
             decisions[int(event["iteration"])] = event
         elif kind in {
@@ -127,7 +149,9 @@ def load_trajectory(run_dir: Path, *, root: Path | None = None) -> dict:
     duplicate_turns = 0
     total_tokens = 0
 
-    for iteration in sorted(set(decisions) | set(results_by_iter)):
+    for iteration in sorted(set(requests_by_iter) | set(decisions) | set(results_by_iter)):
+        req_event = requests_by_iter.get(iteration, {})
+        req_payload = req_event.get("payload")
         dec_event = decisions.get(iteration, {})
         dec = dec_event.get("value") or {}
         usage = dec_event.get("usage") or {}
@@ -148,6 +172,9 @@ def load_trajectory(run_dir: Path, *, root: Path | None = None) -> dict:
             "duplicate": False,
             "sequence": res_event.get("sequence"),
         }
+        if isinstance(req_payload, dict):
+            step["payload"] = req_payload
+            step["context_budget"] = _context_budget(instructions, req_payload)
         if res_kind == "model_error":
             step["ok"] = False
             step["stderr"] = _clip_output(str(res_event.get("reason") or ""))
@@ -248,6 +275,7 @@ def load_trajectory(run_dir: Path, *, root: Path | None = None) -> dict:
         "truncated_turns": truncated_turns,
         "duplicate_turns": duplicate_turns,
         "steps": steps,
+        "instructions": instructions,
         "plan": _read_text(run_dir / "plan.md"),
         "runbook": _read_text(run_dir / "runbook.sh"),
         "diff": _read_text(run_dir / "workspace.diff"),
