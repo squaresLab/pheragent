@@ -759,3 +759,108 @@ def test_run_suite_skips_replay_on_failure_and_stops_gracefully_on_credit_exhaus
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "suite stopped early: API credit balance exhausted" in captured.err
+
+
+def test_reflect_on_run_skips_infra_failure_and_calls_llm_for_agent_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pheragent.deployment.llm import LLMClient
+    from pheragent.evaluation.reflexion import ReflectionOutput, reflect_on_run
+
+    infra_dir = tmp_path / "infra-run"
+    infra_dir.mkdir()
+    (infra_dir / "eval-metrics.json").write_text(
+        json.dumps({"status": "FAILED", "check_pass": False}), encoding="utf-8"
+    )
+    (infra_dir / "events.jsonl").write_text(
+        json.dumps({"sequence": 1, "event": "model_error", "reason": "HTTP 429"}) + "\n",
+        encoding="utf-8",
+    )
+
+    called: list[dict] = []
+
+    def _fake_complete(self, _model_cls, *, instructions, payload, **_kw):
+        called.append({"model": self.model, "instructions": instructions, "payload": payload})
+        return ReflectionOutput(reflection="  Use --server-side apply for large CRDs.  "), {}
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+    assert reflect_on_run(infra_dir, [], model="gpt-5.6-terra") is None
+    assert called == []
+
+    fail_dir = tmp_path / "agent-fail"
+    fail_dir.mkdir()
+    (fail_dir / "eval-metrics.json").write_text(
+        json.dumps({"status": "FAILED", "check_pass": False}), encoding="utf-8"
+    )
+    (fail_dir / "task.json").write_text(
+        json.dumps({"task": {"objective": "Deploy Argo CD"}}), encoding="utf-8"
+    )
+    (fail_dir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "sequence": 1,
+                "iteration": 1,
+                "event": "shell_result",
+                "command": ["kubectl", "apply", "-f", "install.yaml"],
+                "exit_code": 1,
+                "state_changing": True,
+                "result": {
+                    "execution": {"exit_code": 1, "stderr": "metadata.annotations too long"}
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    note = reflect_on_run(fail_dir, ["Prior note"], model="gpt-5.6-terra")
+    assert note == "Use --server-side apply for large CRDs."
+    assert len(called) == 1
+    assert called[0]["payload"]["task_objective"] == "Deploy Argo CD"
+    assert called[0]["payload"]["past_reflections"] == ["Prior note"]
+    assert len(called[0]["payload"]["failed_trajectory"]) == 1
+
+
+def test_evaluation_cli_subcommands_run_episodes_and_insights(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from pheragent.evaluation import __main__ as eval_cli
+    from pheragent.evaluation.runner import SuiteResult
+
+    fake_suite = SuiteResult(
+        suite_name="demo",
+        split="val",
+        model="gpt-5.6-terra",
+        trials=1,
+        aggregates=[],
+        runs=[],
+    )
+    monkeypatch.setattr(eval_cli, "run_suite", lambda *_a, **_kw: fake_suite)
+    rc_run = eval_cli.main(
+        [
+            "run",
+            str(tmp_path / "suite.yaml"),
+            "--output",
+            str(tmp_path / "out"),
+            "--no-replay",
+            "--no-sandbox",
+            "--json",
+        ]
+    )
+    assert rc_run == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["suite_name"] == "demo"
+
+    train_dir = tmp_path / "train"
+    train_dir.mkdir()
+    episodes_file = tmp_path / "episodes.jsonl"
+    rc_ep = eval_cli.main(["episodes", str(train_dir), "--output", str(episodes_file)])
+    assert rc_ep == 0
+    assert "appended 0 new episode(s)" in capsys.readouterr().out
+
+    monkeypatch.setattr(eval_cli, "extract_insights", lambda *_a, **_kw: ([], 0))
+    rc_ins = eval_cli.main(
+        ["insights", str(episodes_file), "--output", str(tmp_path / "insights.md")]
+    )
+    assert rc_ins == 0
+    assert "completed 0 extractor call(s)" in capsys.readouterr().out

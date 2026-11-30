@@ -878,3 +878,114 @@ def test_read_only_recognizes_namespaced_kubectl_wait_rollout_and_compose_flags(
     assert _read_only(["docker", "compose", "-f", "a.yml", "-f", "b.yml", "ps", "--all"])
     assert not _read_only(["kubectl", "-n", "argocd", "rollout", "restart", "deploy/x"])
     assert not _read_only(["docker", "compose", "-f", "a.yml", "up", "-d"])
+
+
+def test_interaction_resolves_inputs_prompts_and_confirmations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from pheragent.deployment import interaction
+    from pheragent.deployment.task import DeploymentTask, InputRequest, TaskInput
+
+    secret_file = tmp_path / "cert.pem"
+    secret_file.write_text("CERT-BODY", encoding="utf-8")
+    monkeypatch.setenv("TEST_API_TOKEN", "tok-123")
+
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy"},
+            "sources": {"repositories": ["app"]},
+            "environment": {"type": "shell"},
+            "inputs": {
+                "DOMAIN": TaskInput(value="example.org"),
+                "TOKEN": TaskInput(from_env="TEST_API_TOKEN", sensitive=True),
+                "CERT": TaskInput(from_file=Path("cert.pem"), sensitive=True),
+            },
+        }
+    )
+    state = {"inputs": interaction.input_state(task, tmp_path)}
+    assert state["inputs"]["DOMAIN"]["available"] is True
+    assert state["inputs"]["DOMAIN"]["value"] == "example.org"
+    assert "value" not in state["inputs"]["TOKEN"]
+    assert interaction.input_value(task, "DOMAIN", tmp_path) == ("example.org\n", False)
+    assert interaction.input_value(task, "TOKEN", tmp_path) == ("tok-123\n", True)
+    assert interaction.input_value(task, "CERT", tmp_path) == ("CERT-BODY\n", True)
+
+    reqs = [
+        InputRequest(name="DOMAIN", prompt="Domain"),
+        InputRequest(name="REGION", prompt="AWS region"),
+        InputRequest(name="DB_PASS", prompt="DB password", sensitive=True),
+    ]
+    assert [r.name for r in interaction.missing_inputs(state, reqs)] == ["REGION", "DB_PASS"]
+
+    ask = _decision("ask", "Need deployment config", required_inputs=reqs)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert interaction.prompt_for_inputs(task, state, ask) == []
+    assert interaction.choose_option("Pick one", ["a", "b"]) is None
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "eu-west-1")
+    monkeypatch.setattr(interaction, "getpass", lambda _prompt="": "s3cr3t-pass")
+    provided = interaction.prompt_for_inputs(task, state, ask)
+    assert provided == ["REGION", "DB_PASS"]
+    assert task.inputs["REGION"].value == "eu-west-1"
+    assert task.inputs["DB_PASS"].from_env == "DB_PASS"
+    assert task.inputs["DB_PASS"].value is None
+    assert interaction.input_value(task, "DB_PASS", tmp_path) == ("s3cr3t-pass\n", True)
+    monkeypatch.delenv("DB_PASS", raising=False)
+
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "2")
+    assert interaction.choose_option("Pick route", ["helm", "compose"]) == "compose"
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
+    assert interaction.choose_option("Pick route", ["helm", "compose"]) is None
+
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
+    assert interaction.confirm_source("https://example.org/repo", ["README.md"], "needed") is True
+
+    def _eof(_prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", _eof)
+    assert interaction.confirm_source("https://example.org/repo", ["README.md"], "needed") is False
+
+
+def test_run_deployment_command_handles_success_failure_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    from pheragent.deployment import cli as deploy_cli
+
+    args = argparse.Namespace(
+        task=tmp_path / "task.yaml",
+        output=tmp_path / "out",
+        model="gpt-5.6-terra",
+        execute=True,
+        resume=False,
+    )
+    fake_report = {
+        "status": "SUCCESS",
+        "reason": "verified",
+        "usage": {"requests": 2, "total_tokens": 300, "input_tokens": 250, "output_tokens": 50},
+        "components": [{"name": "deployment", "deployed": True}],
+    }
+    monkeypatch.setattr(deploy_cli, "run_deployment_agent", lambda *_a, **_kw: fake_report)
+    assert deploy_cli.run_deployment_command(args) == 0
+    out = capsys.readouterr().out
+    assert "result: SUCCESS" in out
+    assert "Deployed components: deployment" in out
+
+    monkeypatch.setattr(
+        deploy_cli,
+        "run_deployment_agent",
+        lambda *_a, **_kw: {**fake_report, "status": "FAILED", "components": []},
+    )
+    assert deploy_cli.run_deployment_command(args) == 1
+
+    def _boom(*_a, **_kw):
+        raise ValueError("OPENAI_API_KEY is required")
+
+    monkeypatch.setattr(deploy_cli, "run_deployment_agent", _boom)
+    assert deploy_cli.run_deployment_command(args) == 2
+    assert "deployment error: OPENAI_API_KEY is required" in capsys.readouterr().err
