@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shlex
 import time
 from collections.abc import Sequence
@@ -13,8 +12,9 @@ from .components import HarnessComponent, TurnContext, build_instructions, defau
 from .console import console, format_duration
 from .history import RunHistory
 from .interaction import input_state, input_value, missing_inputs, prompt_for_inputs
-from .llm import LLMClient, LLMError
+from .llm import LLMClient, LLMError, check_credentials
 from .redaction import redact_secrets
+from .runbook import synthesize_runbook
 from .runtime import execute_command
 from .sandbox import Sandbox
 from .serialization import load_yaml, write_json, write_yaml
@@ -172,8 +172,8 @@ def run_deployment_agent(
     started = time.monotonic()
     task_path = task_path.resolve()
     task = DeploymentTask.model_validate(load_yaml(task_path))
-    if decide is None and not os.getenv("OPENAI_API_KEY"):
-        raise ValueError("OPENAI_API_KEY is required before acquiring deployment sources")
+    if decide is None:
+        check_credentials(model)
     if task.environment.kubeconfig:
         task.environment.kubeconfig = (task_path.parent / task.environment.kubeconfig).resolve()
         if not task.environment.kubeconfig.is_file():
@@ -448,6 +448,18 @@ def run_deployment_agent(
     workspace_diff = sources.workspace_diff(output / "workspace")
     if workspace_diff:
         (output / "workspace.diff").write_text(workspace_diff, encoding="utf-8")
+    runbook_text = None
+    if status == "SUCCESS" and decide is None:
+        try:
+            with console.phase("Synthesizing runbook.sh"):
+                runbook_text = synthesize_runbook(output, history, task, model=model)
+        except LLMError:
+            runbook_text = None
+    if runbook_text is None:
+        runbook_text = history.runbook(task)
+    runbook = output / "runbook.sh"
+    runbook.write_text(runbook_text, encoding="utf-8")
+    runbook.chmod(0o755)
     report = {
         "status": status,
         "reason": reason,
@@ -464,9 +476,6 @@ def run_deployment_agent(
         component.on_report(report)
     write_json(output / "final-report.json", report)
     history.append("stop", result=report)
-    runbook = output / "runbook.sh"
-    runbook.write_text(history.runbook(task), encoding="utf-8")
-    runbook.chmod(0o755)
     usage = report["usage"]
     console.summary(
         status,

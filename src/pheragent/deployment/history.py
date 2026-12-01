@@ -191,16 +191,11 @@ class RunHistory:
                 plan = event["content"]
         return plan
 
-    def runbook(self, task: DeploymentTask) -> str:
+    def runbook_header(
+        self, task: DeploymentTask, *, used_stdin: set[str] | None = None
+    ) -> tuple[list[str], list[str]]:
+        """Build the deterministic runbook header (target guards, pinned sources, inputs)."""
         events = self.events()
-        shell_events = {
-            event["sequence"]: event for event in events if event["event"] == "shell_result"
-        }
-        decisions = {
-            event["iteration"]: event["value"]
-            for event in events
-            if event["event"] == "decision" and "iteration" in event
-        }
         inputs = task.inputs
         gaps: list[str] = []
         lines = [
@@ -218,7 +213,8 @@ class RunHistory:
             lines.extend(
                 [
                     "# HUMAN INPUT KUBECONFIG: credentials for the declared Kubernetes target.",
-                    ': "${KUBECONFIG:?Set KUBECONFIG for the declared target}"',
+                    'KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"',
+                    "export KUBECONFIG",
                     'test -r "$KUBECONFIG"',
                     f'test "$(kubectl config current-context)" = '
                     f"{shlex.quote(task.environment.context or '')}",
@@ -238,8 +234,8 @@ class RunHistory:
                 git_revision = shlex.quote(source["resolved_revision"])
                 lines.extend(
                     [
-                        f'if [ ! -d {path}/.git ]; then',
-                        f'  git clone {shlex.quote(location)} {path}',
+                        f"if [ ! -d {path}/.git ]; then",
+                        f"  git clone {shlex.quote(location)} {path}",
                         "fi",
                         f"git -C {path} checkout -q {git_revision}",
                         f'test "$(git -C {path} rev-parse HEAD)" = {git_revision}',
@@ -253,6 +249,63 @@ class RunHistory:
             if event["event"] == "decision" and event["value"].get("action") == "ask"
             for item in event["value"].get("required_inputs", [])
         }
+        for name in sorted(set(inputs) | (used_stdin or set())):
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                gaps.append(f"Input name cannot be used in a shell script: {name}")
+                continue
+            prompt = prompts.get(name, "Provide the value used in the original run.")
+            lines.extend(_comment(f"HUMAN INPUT {name}: {prompt}"))
+            item = inputs.get(name)
+            if item and item.value is not None:
+                value = f"export {name}={shlex.quote(item.value)}"
+                if redact_secrets(value) != value:
+                    gaps.append(f"Input {name} may contain a secret; provide it at replay time")
+                else:
+                    lines.append(value)
+            elif item and item.from_file:
+                lines.extend(
+                    [
+                        f': "${{{name}_FILE:?Set {name}_FILE to a readable input file}}"',
+                        f'test -r "${name}_FILE"',
+                    ]
+                )
+            else:
+                variable = item.from_env if item and item.from_env else name
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
+                    gaps.append(f"Invalid environment variable for {name}")
+                    continue
+                lines.append(f': "${{{variable}:?Provide {name}}}"')
+                lines.append(f"export {variable}")
+        return lines, gaps
+
+    @staticmethod
+    def runbook_footer(task: DeploymentTask) -> list[str]:
+        """Build the deterministic final acceptance check lines from task.check."""
+        if not task.task.check:
+            return []
+        lines = ["", "# Final acceptance check"]
+        commands = (
+            [shlex.join(task.task.check)]
+            if len(task.task.check) > 1
+            and all(not any(ch.isspace() for ch in item) for item in task.task.check)
+            else task.task.check
+        )
+        for check_cmd in commands:
+            lines.append(f'(cd "$WORKSPACE" && {check_cmd})')
+        return lines
+
+    def runbook(self, task: DeploymentTask) -> str:
+        events = self.events()
+        shell_events = {
+            event["sequence"]: event for event in events if event["event"] == "shell_result"
+        }
+        decisions = {
+            event["iteration"]: event["value"]
+            for event in events
+            if event["event"] == "decision" and "iteration" in event
+        }
+        inputs = task.inputs
+        gaps: list[str] = []
         used_stdin: set[str] = set()
         body: list[str] = ["", "# Deployment and component checks"]
 
@@ -346,46 +399,10 @@ class RunHistory:
                 add_command(sequence, component["component"])
             previous_record = component["sequence"]
 
-        for name in sorted(set(inputs) | used_stdin):
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-                gaps.append(f"Input name cannot be used in a shell script: {name}")
-                continue
-            prompt = prompts.get(name, "Provide the value used in the original run.")
-            lines.extend(_comment(f"HUMAN INPUT {name}: {prompt}"))
-            item = inputs.get(name)
-            if item and item.value is not None:
-                value = f"export {name}={shlex.quote(item.value)}"
-                if redact_secrets(value) != value:
-                    gaps.append(f"Input {name} may contain a secret; provide it at replay time")
-                else:
-                    lines.append(value)
-            elif item and item.from_file:
-                lines.extend(
-                    [
-                        f': "${{{name}_FILE:?Set {name}_FILE to a readable input file}}"',
-                        f'test -r "${name}_FILE"',
-                    ]
-                )
-            else:
-                variable = item.from_env if item and item.from_env else name
-                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
-                    gaps.append(f"Invalid environment variable for {name}")
-                    continue
-                lines.append(f': "${{{variable}:?Provide {name}}}"')
-                lines.append(f"export {variable}")
-
+        lines, header_gaps = self.runbook_header(task, used_stdin=used_stdin)
+        gaps = [*header_gaps, *gaps]
         lines.extend(body)
-
-        if task.task.check:
-            lines.extend(["", "# Final acceptance check"])
-            commands = (
-                [shlex.join(task.task.check)]
-                if len(task.task.check) > 1
-                and all(not any(ch.isspace() for ch in item) for item in task.task.check)
-                else task.task.check
-            )
-            for check_cmd in commands:
-                lines.append(f'(cd "$WORKSPACE" && {check_cmd})')
+        lines.extend(self.runbook_footer(task))
         if gaps:
             warning = [line for gap in gaps for line in _comment(f"INCOMPLETE: {gap}")]
             lines[4:4] = warning + ["exit 1  # Resolve runbook gaps before replaying changes."]

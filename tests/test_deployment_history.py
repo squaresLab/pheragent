@@ -507,3 +507,78 @@ def test_runbook_accepts_final_check_after_fix_and_rejects_stale_only_check(
     assert "check predates its last action" in history.runbook(task)
 
 
+def test_synthesize_runbook_preserves_deterministic_envelope_and_logs_usage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pheragent.deployment.llm import LLMClient
+    from pheragent.deployment.runbook import RunbookDraft, synthesize_runbook
+
+    history = RunHistory(tmp_path)
+    history.append(
+        "sources_acquired",
+        sources={
+            "sources": [
+                {
+                    "id": "app",
+                    "kind": "git",
+                    "location": "https://example.org/app.git",
+                    "resolved_revision": "deadbeef1234",
+                }
+            ]
+        },
+    )
+    history.append(
+        "shell_result",
+        iteration=1,
+        command=["helm", "upgrade", "--install", "app", "./chart"],
+        working_directory="app",
+        state_changing=True,
+        exit_code=0,
+        result={"status": "succeeded", "execution": {"exit_code": 0}},
+    )
+    (tmp_path / "workspace.diff").write_text("+replicas: 2\n", encoding="utf-8")
+
+    task = DeploymentTask.model_validate(
+        {
+            "task": {
+                "objective": "Deploy app to kind-eval",
+                "check": ["kubectl --context kind-eval -n app get pods"],
+            },
+            "sources": {"repositories": ["app"]},
+            "environment": {"type": "kubernetes", "context": "kind-eval"},
+        }
+    )
+
+    seen_payloads: list[dict] = []
+
+    def _fake_complete(self, _model_cls, *, instructions, payload, **_kw):
+        seen_payloads.append(payload)
+        return (
+            RunbookDraft(
+                script=(
+                    "```sh\n"
+                    "#!/bin/sh\n"
+                    "set -eu\n"
+                    '(cd "$WORKSPACE"/app && helm upgrade --install app ./chart --wait)\n'
+                    "export API_TOKEN=super-secret-value\n"
+                    "```"
+                )
+            ),
+            {"input_tokens": 120, "output_tokens": 40, "total_tokens": 160, "requests": 1},
+        )
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+    script = synthesize_runbook(tmp_path, history, task, model="gpt-5.6-terra")
+
+    assert 'KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"' in script
+    assert "git -C \"$WORKSPACE\"/app checkout -q deadbeef1234" in script
+    assert "(cd \"$WORKSPACE\"/app && helm upgrade --install app ./chart --wait)" in script
+    assert "super-secret-value" not in script
+    assert "```" not in script
+    assert script.count("#!/bin/sh") == 1
+    assert "(cd \"$WORKSPACE\" && kubectl --context kind-eval -n app get pods)" in script
+    assert seen_payloads[0]["workspace_diff"] == "+replicas: 2\n"
+    assert history.usage()["total_tokens"] == 160
+
+
+

@@ -1,3 +1,3 @@
 #!/bin/sh
 set -eu
-pkill -f "caddy" >/dev/null 2>&1 || true
+pkill -x "caddy" >/dev/null 2>&1 || true
