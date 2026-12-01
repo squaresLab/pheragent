@@ -100,6 +100,8 @@ def test_sandbox_wrap_hides_repo_scrubs_secrets_and_orders_mounts(tmp_path: Path
     assert "--die-with-parent" in argv
     assert argv.index("--tmpfs") < argv.index("--bind")
     assert str(secret_repo) in argv
+    if Path("/run/user").is_dir():
+        assert "/run/user" in argv
     assert argv[-3:] == ["--", "ls", "-la"]
     assert env == {"PATH": "/usr/bin:/bin", "TERM": "xterm", "HOME": str(home_dir)}
 

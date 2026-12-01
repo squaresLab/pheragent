@@ -169,6 +169,8 @@ class Sandbox:
         for hidden in self.hide_paths:
             if hidden.is_dir():
                 argv.extend(["--tmpfs", str(hidden)])
+        if Path("/run/user").is_dir():
+            argv.extend(["--tmpfs", "/run/user"])
         argv.extend(["--bind", str(self.workspace), str(self.workspace)])
         argv.extend(["--bind", str(self.home_dir), str(self.home_dir)])
         if self.kubeconfig:

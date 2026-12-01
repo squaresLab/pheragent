@@ -7,6 +7,8 @@ import shlex
 from collections import Counter
 from pathlib import Path
 
+from .metrics import timing_breakdown
+
 _DOC_READ_COMMANDS = {
     "cat",
     "find",
@@ -255,6 +257,7 @@ def load_trajectory(run_dir: Path, *, root: Path | None = None) -> dict:
     status = str(metrics.get("status") or report.get("status") or "INCOMPLETE")
     report_tokens = int((report.get("usage") or {}).get("total_tokens") or 0)
     final_tokens = int(metrics.get("total_tokens") or report_tokens or total_tokens)
+    llm_seconds, shell_seconds = timing_breakdown(events)
     return {
         **identity,
         "path": str(run_dir),
@@ -269,6 +272,8 @@ def load_trajectory(run_dir: Path, *, root: Path | None = None) -> dict:
         "duration_seconds": float(
             metrics.get("duration_seconds") or report.get("duration_seconds") or 0.0
         ),
+        "llm_duration_seconds": float(metrics.get("llm_duration_seconds") or llm_seconds),
+        "shell_duration_seconds": float(metrics.get("shell_duration_seconds") or shell_seconds),
         "total_tokens": final_tokens,
         "doc_read_turns": doc_read_turns,
         "doc_read_tokens": doc_read_tokens,

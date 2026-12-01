@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 from datetime import UTC, datetime
@@ -15,9 +16,10 @@ from ..deployment.agent import run_deployment_agent
 from ..deployment.components import ReflectionComponent, resolve_components
 from ..deployment.console import console
 from ..deployment.serialization import load_yaml
+from ..deployment.task import DeploymentTask
 from .metrics import AggregateMetrics, RunMetrics, aggregate_runs, evaluate_run
 from .reflexion import reflect_on_run
-from .replay import _run_shell
+from .replay import _run_shell, verify_checks
 from .report import render_aggregate, render_summary, write_evaluation
 
 
@@ -130,6 +132,8 @@ def run_suite(
                         raise RuntimeError(
                             f"pre-trial setup failed for {task_spec.name}: {err or code}"
                         )
+                if teardown or setup:
+                    _assert_clean_target(task_path, task_spec.name, cwd=suite_path.parent)
                 run_name = f"{variant_name}__{task_spec.name}__t{trial}"
                 run_dir = root / run_name
                 components = resolve_components(component_specs)
@@ -248,6 +252,23 @@ def _report_eval_summary(task_name: str, metrics: RunMetrics) -> None:
         "VERIFIED PASS" if verified else "FAIL",
         {"task": task_name, "check": check_label, "replay": replay_label},
     )
+
+
+def _assert_clean_target(task_path: Path, task_name: str, *, cwd: Path) -> None:
+    """Fail fast if task.check already passes on a supposedly clean target before the trial."""
+    task = DeploymentTask.model_validate(load_yaml(task_path))
+    if not task.task.check:
+        return
+    fast_checks = [
+        re.sub(r"--retry\s+\d+", "--retry 0 --max-time 3", cmd) for cmd in task.task.check
+    ]
+    probe_task = task.model_copy(
+        update={"task": task.task.model_copy(update={"check": fast_checks})}
+    )
+    if verify_checks(probe_task, cwd, timeout=15).passed:
+        raise RuntimeError(
+            f"dirty target for {task_name}: task.check already passed before trial started"
+        )
 
 
 def _is_credit_exhausted(report: dict) -> bool:

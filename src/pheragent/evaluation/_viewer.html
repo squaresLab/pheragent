@@ -262,6 +262,7 @@ function renderMain() {
       <div class="stats">
         <div class="stat"><div class="k">Cycles</div><div class="v">${r.cycles}</div></div>
         <div class="stat"><div class="k">Duration</div><div class="v">${fmtDur(r.duration_seconds)}</div></div>
+        <div class="stat"><div class="k">LLM / Shell</div><div class="v">${fmtDur(r.llm_duration_seconds || 0)} / ${fmtDur(r.shell_duration_seconds || 0)}</div></div>
         <div class="stat"><div class="k">Tokens</div><div class="v">${fmtNum(r.total_tokens)}</div></div>
         <div class="stat"><div class="k">Doc Reads</div><div class="v">${r.doc_read_turns} (${docPct}% tok)</div></div>
         <div class="stat"><div class="k">Truncated (&gt;1.2k)</div><div class="v">${r.truncated_turns}</div></div>

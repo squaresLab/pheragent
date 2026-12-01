@@ -613,7 +613,7 @@ def test_run_suite_runs_finally_cleanup_on_exception_and_reports_teardown_failur
         f"#!/bin/sh\nset -eu\necho teardown >> {lifecycle}\n", encoding="utf-8"
     )
     (task_dir / "task.yaml").write_text(
-        "task:\n  objective: Deploy app\n  check: ['true']\n"
+        "task:\n  objective: Deploy app\n  check: ['test -f app/deployed']\n"
         "sources:\n  repositories: ['app']\nenvironment:\n  type: shell\n",
         encoding="utf-8",
     )
@@ -734,7 +734,7 @@ def test_run_suite_skips_replay_on_failure_and_stops_gracefully_on_credit_exhaus
     repo_dir = task_dir / "app"
     repo_dir.mkdir(parents=True)
     (task_dir / "task.yaml").write_text(
-        "task:\n  objective: Deploy app\n  check: ['true']\n"
+        "task:\n  objective: Deploy app\n  check: ['test -f app/deployed']\n"
         "sources:\n  repositories: ['app']\nenvironment:\n  type: shell\n",
         encoding="utf-8",
     )
@@ -864,3 +864,45 @@ def test_evaluation_cli_subcommands_run_episodes_and_insights(
     )
     assert rc_ins == 0
     assert "completed 0 extractor call(s)" in capsys.readouterr().out
+
+
+def test_run_suite_aborts_on_dirty_target_when_check_already_passes(tmp_path: Path) -> None:
+    import pytest
+
+    task_dir = tmp_path / "dirty-task"
+    (task_dir / "app").mkdir(parents=True)
+    (task_dir / "teardown.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (task_dir / "task.yaml").write_text(
+        "task:\n  objective: Deploy app\n  check: ['true']\n"
+        "sources:\n  repositories: ['app']\nenvironment:\n  type: shell\n",
+        encoding="utf-8",
+    )
+    suite_file = tmp_path / "suite.yaml"
+    suite_file.write_text(
+        f"name: dirty-check\ntrials: 1\nreplay: false\nsandbox: false\n"
+        f"tasks:\n  - name: app\n    task: {task_dir / 'task.yaml'}\n"
+        f"variants:\n  base: [recent_history:5]\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="dirty target for app"):
+        run_suite(suite_file, tmp_path / "out", decide=lambda *_a: None, sandbox=False)
+
+
+def test_timing_breakdown_separates_llm_thinking_and_shell_execution() -> None:
+    from pheragent.evaluation.metrics import timing_breakdown
+
+    events = [
+        {"iteration": 1, "event": "model_request", "time": "2026-12-01T10:00:00+00:00"},
+        {"iteration": 1, "event": "decision", "time": "2026-12-01T10:00:06+00:00"},
+        {
+            "iteration": 1,
+            "event": "shell_result",
+            "result": {"execution": {"duration_seconds": 3.5}},
+        },
+        {"iteration": 2, "event": "model_request", "time": "2026-12-01T10:00:10+00:00"},
+        {"iteration": 2, "event": "decision", "time": "2026-12-01T10:00:14+00:00"},
+    ]
+    llm_s, shell_s = timing_breakdown(events)
+    assert llm_s == 10.0
+    assert shell_s == 3.5

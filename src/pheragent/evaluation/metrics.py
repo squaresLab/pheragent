@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from statistics import median
 
@@ -42,6 +43,8 @@ class RunMetrics(BaseModel):
     write_commands: int = 0
     read_to_write_ratio: float | None = None
     duration_seconds: float = 0.0
+    llm_duration_seconds: float = 0.0
+    shell_duration_seconds: float = 0.0
     requests: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -143,6 +146,32 @@ def aggregate_runs(runs: Sequence[RunMetrics], *, label: str = "suite") -> Aggre
     )
 
 
+def timing_breakdown(events: Sequence[dict]) -> tuple[float, float]:
+    """Return (llm_duration_seconds, shell_duration_seconds) from event timestamps and durations."""
+    shell_seconds = sum(
+        float(((event.get("result") or {}).get("execution") or {}).get("duration_seconds") or 0.0)
+        for event in events
+        if event.get("event") == "shell_result"
+    )
+    req_times: dict[int, datetime] = {}
+    llm_seconds = 0.0
+    for event in events:
+        kind = event.get("event")
+        iteration = event.get("iteration")
+        raw_time = event.get("time") or event.get("timestamp")
+        if iteration is None or not isinstance(raw_time, str):
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if kind == "model_request":
+            req_times[int(iteration)] = parsed
+        elif kind in {"decision", "model_error"} and int(iteration) in req_times:
+            llm_seconds += max(0.0, (parsed - req_times.pop(int(iteration))).total_seconds())
+    return round(llm_seconds, 2), round(shell_seconds, 2)
+
+
 def _task_key(metrics: RunMetrics) -> str:
     if metrics.task_name:
         return metrics.task_name
@@ -217,6 +246,7 @@ def evaluate_run(
             check_pass = outcome.check.passed
 
     false_positive = _false_positive(status, check_pass, replay_pass)
+    llm_seconds, shell_seconds = timing_breakdown(events)
 
     return RunMetrics(
         run_name=_run_name(run_dir),
@@ -243,6 +273,8 @@ def evaluate_run(
         write_commands=writes,
         read_to_write_ratio=round(reads / writes, 2) if writes else None,
         duration_seconds=round(float(report.get("duration_seconds") or 0.0), 2),
+        llm_duration_seconds=llm_seconds,
+        shell_duration_seconds=shell_seconds,
         requests=usage["requests"],
         input_tokens=usage["input_tokens"],
         output_tokens=usage["output_tokens"],
