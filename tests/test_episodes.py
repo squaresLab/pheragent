@@ -186,3 +186,25 @@ def test_extract_repair_spans_keeps_read_commands_and_merges_overlaps() -> None:
     # covering read-only inspection (seq 3, 4) AND the actual fix (seq 6, 7, 8).
     assert len(spans) == 1
     assert [s.sequence for s in spans[0]] == [2, 3, 4, 5, 6, 7, 8]
+
+
+def test_sync_episodes_bounds_large_diffs_and_handles_unicode_line_separators(
+    tmp_path: Path,
+) -> None:
+    from pheragent.evaluation.insights import _load_train_episodes
+
+    run_dir = tmp_path / "train" / "suite-1" / "baseline__uptime-kuma-native__t1"
+    _write_run(run_dir)
+    # Include both oversized content (>8k) and Unicode line separators (\x85, \u2028) that
+    # str.splitlines() would split mid-JSON if JSONL were not read line-by-line on '\n'.
+    (run_dir / "workspace.diff").write_text(
+        "diff header\x85middle\u2028" + ("x" * 20_000), encoding="utf-8"
+    )
+    out = tmp_path / "experience" / "episodes.jsonl"
+
+    assert sync_episodes(tmp_path / "train", out) == 1
+    assert sync_episodes(tmp_path / "train", out) == 0
+    episodes = _load_train_episodes(out)
+    assert len(episodes) == 1
+    assert len(episodes[0].workspace_diff) < 8_200
+    assert "truncated at 8,000 chars" in episodes[0].workspace_diff

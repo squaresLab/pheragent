@@ -16,10 +16,10 @@ for project in $projects; do
   fi
   vols=$(docker volume ls -q --filter "label=com.docker.compose.project=$project")
   if [ -n "$vols" ]; then
-    docker volume rm $vols >/dev/null
+    docker volume rm $vols >/dev/null 2>&1 || true
   fi
   nets=$(docker network ls -q --filter "label=com.docker.compose.project=$project")
   if [ -n "$nets" ]; then
-    docker network rm $nets >/dev/null
+    docker network rm $nets >/dev/null 2>&1 || true
   fi
 done

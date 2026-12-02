@@ -15,15 +15,16 @@ from .task import Decision
 
 _PLAN_INSTRUCTIONS = """Deployment checklist (plan.md):
 Before changing the target, use a shell action to write a short, ordered checklist in plan.md.
-Start with the steps supported by the deployment sources and refine them as you learn. Pair each
-component or aggregate deployment step with a separate verification step that checks its required
-components; include an end-to-end check when the task requires one. Use - [ ] and - [x]. Check off
-a deployment step only after its action succeeds, and a verification step only after runtime
-evidence passes; cite the relevant event number. Keep completed steps, add or revise unfinished
-steps when evidence changes the route, and leave blocked steps unchecked while pursuing other
-actionable work. The plan is a checklist, not a summary of current state or recent output. Edit
-it only with a shell action, using its path from the plan context. Keep secrets and raw output
-out of plan.md."""
+Create plan.md once after initial inspection and update it only at major milestones or route
+changes rather than after every command. Start with the steps supported by the deployment sources
+and refine them as you learn. Pair each component or aggregate deployment step with a separate
+verification step that checks its required components; include an end-to-end check when the task
+requires one. Use - [ ] and - [x]. Check off a deployment step only after its action succeeds,
+and a verification step only after runtime evidence passes; cite the relevant event number. Keep
+completed steps, add or revise unfinished steps when evidence changes the route, and leave
+blocked steps unchecked while pursuing other actionable work. The plan is a checklist, not a
+summary of current state or recent output. Edit it only with a shell action, using its path from
+the plan context. Keep secrets and raw output out of plan.md."""
 
 _HISTORY_INSTRUCTIONS = """Recent history:
 The context supplies a sliding window of recent decisions with their results. Recent history is

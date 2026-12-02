@@ -7,8 +7,8 @@ task:
     /readyz through the Ingress.
   check:
     - 'kubectl --context kind-eval -n podinfo rollout status deployment/podinfo --timeout=120s'
-    - 'curl -fsS --retry 15 --retry-delay 2 --retry-connrefused -H "Host: podinfo.127.0.0.1.nip.io" http://127.0.0.1:18080/healthz'
-    - 'curl -fsS --retry 10 --retry-delay 2 --retry-connrefused -H "Host: podinfo.127.0.0.1.nip.io" http://127.0.0.1:18080/readyz'
+    - 'curl -fsS --retry 15 --retry-delay 2 --retry-all-errors -H "Host: podinfo.127.0.0.1.nip.io" http://127.0.0.1:18080/healthz'
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-all-errors -H "Host: podinfo.127.0.0.1.nip.io" http://127.0.0.1:18080/readyz'
 sources:
   repositories:
     - location: https://github.com/stefanprodan/podinfo.git

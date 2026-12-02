@@ -5,7 +5,7 @@ task:
     moodle source repository, exposing the web server on HTTP port 8000, and
     verify that Moodle responds over HTTP.
   check:
-    - 'curl -fsSL --retry 25 --retry-delay 3 --retry-connrefused http://localhost:8000/ | grep -qi "moodle"'
+    - 'curl -fsSL --retry 25 --retry-delay 3 --retry-all-errors http://localhost:8000/ | grep -qi "moodle"'
 sources:
   repositories:
     - location: https://github.com/moodlehq/moodle-docker.git

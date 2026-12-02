@@ -22,7 +22,6 @@ Strict three-way split between **Train** (trajectory collection, skill distillat
 - [x] **Uptime Kuma** (`uptime-kuma-docker`, `uptime-kuma-native`) — `https://github.com/louislam/uptime-kuma.git` · Monitoring (App + Volume, port 3001) · `docker`, `native-node`
 - [x] **Podinfo** (`podinfo-docker`, `podinfo-k8s-kustomize`, `podinfo-k8s-helm`) — `https://github.com/stefanprodan/podinfo.git` (`6.17.0`) · Microservice · `docker`, `k8s-kustomize`, `k8s-helm`
 - [x] **Caddy** (`caddy-native`) — `https://github.com/caddyserver/caddy.git` (`v2.11.1`) · Native Go build from source + HTTP/admin API (ports 8088 & 2019) · `native-go`
-- [x] **Terraform Local Docker** (`terraform-docker`) — `https://github.com/hashicorp-education/learn-terraform-docker-container.git` · IaC provisioning (NGINX on port 8000 via `kreuzwerker/docker`) · `terraform`
 - [x] **ArgoCD** (`argocd-k8s`, `argocd-k8s-helm`) — `https://github.com/argoproj/argo-cd.git` & `https://github.com/argoproj/argo-helm.git` · GitOps Controller / CRDs (`argocd` ns, `applications.argoproj.io`) · `k8s-operator`, `k8s-helm` (`kind`)
 - [x] **Paperless-ngx** (`paperless-ngx-compose`) — `https://github.com/paperless-ngx/paperless-ngx.git` · Document Management (Django + Postgres + Redis, port 8000) · `docker-compose` *(no official K8s/Helm; bare-metal requires system OCR/apt packages)*
 

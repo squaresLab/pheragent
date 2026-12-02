@@ -1,0 +1,16 @@
+name: train-phase2c-local
+model: gpt-5.6-terra
+trials: 3
+replay: true
+sandbox: true
+reflexion: true
+timeout: 1800
+tasks:
+  - name: caddy-native
+    task: src/pheragent/evaluation/tasks/train/caddy-native/task.yaml
+  - name: openspp-compose
+    task: src/pheragent/evaluation/tasks/train/openspp-compose/task.yaml
+  - name: paperless-ngx-compose
+    task: src/pheragent/evaluation/tasks/train/paperless-ngx-compose/task.yaml
+variants:
+  baseline: [plan, recent_history:10, repeat_guard:3, budget]

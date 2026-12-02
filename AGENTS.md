@@ -11,6 +11,11 @@ Rules:
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
 - After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
 
+## Product direction
+
+- Develop and iterate locally first (benchmarks, ablations, local Docker/kind), while ensuring every agent, harness, and safety decision translates cleanly to a production deployment agent an engineer can use on provisioned cloud/AWS infrastructure.
+- Prefer real operator guarantees over benchmark-only shortcuts: scoped credentials and blast-radius isolation, auditable redacted logs, reproducible `runbook.sh` output, safe defaults (no placeholder secrets), and clear operator handovers.
+
 ## Git commits
 
 - Periodically remind the user to commit changes after completing a coherent feature, bug-fix set, or reasonable batch of edits so work stays organized in small, reviewable commits.

@@ -4,9 +4,9 @@ task:
     Docker Compose route. Observe what is already running, check prerequisites,
     choose the next source-grounded action, and verify the deployed system.
   check:
-    - 'curl -fsS --retry 30 --retry-delay 3 --retry-connrefused -o /dev/null http://localhost:8080/'
-    - 'curl -fsS --retry 20 --retry-delay 3 --retry-connrefused http://localhost:8080/grafana/api/health'
-    - 'curl -fsS --retry 20 --retry-delay 3 --retry-connrefused -o /dev/null http://localhost:8080/jaeger/ui/'
+    - 'curl -fsS --retry 30 --retry-delay 3 --retry-all-errors -o /dev/null http://localhost:8080/'
+    - 'curl -fsS --retry 20 --retry-delay 3 --retry-all-errors http://localhost:8080/grafana/api/health'
+    - 'curl -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null http://localhost:8080/jaeger/ui/'
 sources:
   repositories:
     - location: https://github.com/open-telemetry/opentelemetry-demo.git

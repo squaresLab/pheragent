@@ -7,9 +7,9 @@ if [ -n "$ids" ]; then
 fi
 vols=$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")
 if [ -n "$vols" ]; then
-  docker volume rm $vols >/dev/null
+  docker volume rm $vols >/dev/null 2>&1 || true
 fi
 nets=$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT")
 if [ -n "$nets" ]; then
-  docker network rm $nets >/dev/null
+  docker network rm $nets >/dev/null 2>&1 || true
 fi

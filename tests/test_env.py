@@ -17,6 +17,8 @@ export PHERAGENT_MODEL='gpt-5.5'
 """,
         encoding="utf-8",
     )
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("PHERAGENT_MODEL", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "already-set")
 
     loaded = load_dotenv(env_file)

@@ -31,7 +31,8 @@ _TEMPLATE_MARKER = "__PHERAGENT_RUNS_JSON__"
 def _read_text(path: Path, *, limit: int = 24_000) -> str:
     if not path.is_file():
         return ""
-    text = path.read_text(encoding="utf-8", errors="replace")
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        text = handle.read(limit + 1)
     if len(text) <= limit:
         return text
     return text[:limit] + f"\n\n[truncated at {limit:,} characters; full file: {path}]"

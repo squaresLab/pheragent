@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -68,27 +71,28 @@ def test_llm_client_retries_a_malformed_parsed_response(monkeypatch) -> None:
     attempts = 0
     recorded_attempts = []
 
-    class ParsedResponse(SimpleNamespace):
-        def model_dump(self):
-            raise AssertionError("the full parsed response must not be serialized")
-
-    class Responses:
-        def parse(self, **request):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise ValueError("malformed structured response")
-            assert request["text_format"] is Decision
-            return ParsedResponse(
-                output_parsed=expected,
-                output_text=expected.model_dump_json() * 2,
-                usage={"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+    def fake_completion(**request):
+        nonlocal attempts
+        attempts += 1
+        assert request["response_format"] is Decision
+        assert request["drop_params"] is True
+        if attempts == 1:
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="{not valid json"))],
+                usage={"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
             )
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=f"```json\n{expected.model_dump_json()}\n```")
+                )
+            ],
+            usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        )
 
-    monkeypatch.setenv("OPENAI_API_KEY", "test")
     monkeypatch.setattr(
-        "pheragent.deployment.llm._openai_client",
-        lambda **_kwargs: SimpleNamespace(responses=Responses()),
+        "pheragent.deployment.llm._litellm",
+        lambda: SimpleNamespace(completion=fake_completion),
     )
     decision, usage = LLMClient().complete(
         Decision, instructions="decide", payload={}, on_attempt=recorded_attempts.append
@@ -97,9 +101,52 @@ def test_llm_client_retries_a_malformed_parsed_response(monkeypatch) -> None:
     assert decision == expected
     assert attempts == 2
     assert usage["requests"] == 2
-    assert usage["total_tokens"] == 5
+    assert usage["input_tokens"] == 5
+    assert usage["output_tokens"] == 3
+    assert usage["total_tokens"] == 8
     assert [item["status"] for item in recorded_attempts] == ["failed", "succeeded"]
-    assert recorded_attempts[-1]["output"] == expected.model_dump_json() * 2
+
+
+def test_llm_client_routes_custom_base_url_and_provider_credentials(monkeypatch) -> None:
+    import os
+
+    from pheragent.deployment.llm import check_credentials
+
+    seen: list[dict] = []
+    expected = _decision("finish", "ok")
+
+    def fake_completion(**request):
+        seen.append(request)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=expected.model_dump_json()))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=4, total_tokens=14),
+        )
+
+    def fake_validate(model_name: str) -> dict:
+        if model_name.startswith("anthropic/") and not os.getenv("ANTHROPIC_API_KEY"):
+            return {"keys_in_environment": False, "missing_keys": ["ANTHROPIC_API_KEY"]}
+        return {"keys_in_environment": True, "missing_keys": []}
+
+    monkeypatch.setattr(
+        "pheragent.deployment.llm._litellm",
+        lambda: SimpleNamespace(completion=fake_completion, validate_environment=fake_validate),
+    )
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    check_credentials("gpt-5.6-terra")
+    LLMClient(model="gpt-5.6-terra").complete(Decision, instructions="sys", payload={"a": 1})
+    assert seen[-1]["model"] == "openai/gpt-5.6-terra"
+    assert seen[-1]["api_base"] == "https://proxy.example/v1"
+
+    LLMClient(model="anthropic/claude-sonnet-4-5").complete(
+        Decision, instructions="sys", payload={"a": 1}
+    )
+    assert seen[-1]["model"] == "anthropic/claude-sonnet-4-5"
+    assert "api_base" not in seen[-1]
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="ANTHROPIC_API_KEY"):
+        check_credentials("anthropic/claude-sonnet-4-5")
 
 
 def test_failed_model_call_is_recorded_with_its_input_and_usage(tmp_path: Path) -> None:
@@ -351,6 +398,43 @@ def test_long_command_output_shows_omitted_part_and_keeps_full_log(tmp_path: Pat
         result["output_sha256"]
         == hashlib.sha256((tmp_path / "output.log").read_bytes()).hexdigest()
     )
+
+
+def test_stream_command_does_not_hang_when_background_child_keeps_stdout_open(
+    tmp_path: Path,
+) -> None:
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Start detached daemon"},
+            "sources": {"repositories": ["."]},
+            "environment": {"type": "shell"},
+        }
+    )
+    # Parent prints and exits immediately while a background child holds stdout open.
+    script = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "close_fds=False, start_new_session=True); "
+        "print(f'started:{p.pid}', flush=True)"
+    )
+    result = _stream_command(
+        [sys.executable, "-c", script],
+        task,
+        cwd=tmp_path,
+        timeout=10,
+        stdin_value=None,
+        stdin_sensitive=False,
+        log_path=tmp_path / "daemon.log",
+    )
+    # Clean up the background test process regardless of assertion outcome.
+    pid = int(result["stdout"].strip().split("started:")[-1])
+    try:
+        assert result["exit_code"] == 0
+        assert result["timed_out"] is False
+        assert result["duration_seconds"] < 3.0
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
 
 
 def test_first_decision_can_read_a_large_source_file_in_preview(tmp_path: Path) -> None:

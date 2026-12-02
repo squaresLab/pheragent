@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import os
-import queue
 import re
+import select
 import shlex
 import signal
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable
 from contextlib import nullcontext, suppress
@@ -21,6 +21,8 @@ from .redaction import redact_secrets
 from .sandbox import Sandbox
 from .sources import SourceWorkspace
 from .task import Decision, DeploymentTask
+
+_POST_EXIT_DRAIN_SECONDS = 0.5
 
 _READ_COMMANDS = {
     "cat",
@@ -171,9 +173,6 @@ def _stream_command(
             stdin=subprocess.PIPE if stdin_value is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            bufsize=1,
             start_new_session=True,
         )
     except OSError as exc:
@@ -185,45 +184,61 @@ def _stream_command(
             "timed_out": False,
         }
     if process.stdin:
-        process.stdin.write(stdin_value or "")
+        process.stdin.write((stdin_value or "").encode("utf-8"))
         process.stdin.close()
 
-    chunks: queue.Queue[str | None] = queue.Queue()
-
-    def read_output() -> None:
-        assert process.stdout is not None
-        for line in process.stdout:
-            chunks.put(line)
-        chunks.put(None)
-
-    threading.Thread(target=read_output, daemon=True).start()
+    assert process.stdout is not None
+    stdout_fd = process.stdout.fileno()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    head = tail = ""
+    head = tail = pending = ""
     output_characters = output_lines = 0
     finished = timed_out = False
+    exited_at: float | None = None
     verbose = console.verbose
     phase_cm = nullcontext() if verbose else console.phase(f"Running: {safe(shlex.join(command))}")
     with log_path.open("a", encoding="utf-8") as log, phase_cm as phase:
+
+        def consume(line: str) -> None:
+            nonlocal head, tail, output_characters, output_lines
+            line = safe(line)
+            if verbose:
+                print(line, end="", file=sys.stderr, flush=True)
+            elif phase is not None:
+                phase.update(line)
+            log.write(line)
+            log.flush()
+            output_characters += len(line)
+            output_lines += 1
+            head = (head + line)[: output_limit // 2]
+            tail = (tail + line)[-output_limit:]
+
         while not finished:
-            try:
-                chunk = chunks.get(timeout=0.1)
-                if chunk is None:
+            ready, _, _ = select.select([stdout_fd], [], [], 0.1)
+            if ready:
+                raw = os.read(stdout_fd, 4096)
+                if not raw:
+                    pending = (pending + decoder.decode(b"", final=True)).replace("\r\n", "\n")
+                    if pending:
+                        consume(pending)
+                        pending = ""
                     finished = True
                     continue
-                chunk = safe(chunk)
-                if verbose:
-                    print(chunk, end="", file=sys.stderr, flush=True)
-                elif phase is not None:
-                    phase.update(chunk)
-                log.write(chunk)
-                log.flush()
-                output_characters += len(chunk)
-                output_lines += 1
-                head = (head + chunk)[: output_limit // 2]
-                tail = (tail + chunk)[-output_limit:]
-            except queue.Empty:
-                pass
-            if process.poll() is None and time.monotonic() - started >= timeout:
+                pending = (pending + decoder.decode(raw)).replace("\r\n", "\n")
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    consume(line + "\n")
+            elif exited_at is not None and time.monotonic() - exited_at >= _POST_EXIT_DRAIN_SECONDS:
+                pending = (pending + decoder.decode(b"", final=True)).replace("\r\n", "\n")
+                if pending:
+                    consume(pending)
+                    pending = ""
+                finished = True
+                continue
+            if process.poll() is not None:
+                if exited_at is None:
+                    exited_at = time.monotonic()
+            elif time.monotonic() - started >= timeout:
                 timed_out = True
                 with suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGTERM)
@@ -233,7 +248,10 @@ def _stream_command(
                     with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
+                exited_at = time.monotonic()
     process.wait()
+    with suppress(OSError):
+        process.stdout.close()
     with log_path.open("rb") as output_log:
         output_sha256 = hashlib.file_digest(output_log, "sha256").hexdigest()
     truncated = output_characters > output_limit

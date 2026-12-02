@@ -12,6 +12,7 @@ from .insights import extract_insights
 from .metrics import aggregate_runs, compare_runs, evaluate_run
 from .report import render_aggregate, render_comparison, render_summary, write_evaluation
 from .runner import run_suite
+from .viewer import build_viewer
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -22,6 +23,8 @@ def main(argv: list[str] | None = None) -> int:
         return _episodes_cli(raw[1:])
     if raw and raw[0] == "insights":
         return _insights_cli(raw[1:])
+    if raw and raw[0] == "view":
+        return _view_cli(raw[1:])
 
     parser = argparse.ArgumentParser(
         prog="python -m pheragent.evaluation",
@@ -163,11 +166,10 @@ def _episodes_cli(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
     added = sync_episodes(args.trajectories_dir, args.output)
-    total = (
-        sum(1 for line in args.output.read_text(encoding="utf-8").splitlines() if line.strip())
-        if args.output.is_file()
-        else 0
-    )
+    total = 0
+    if args.output.is_file():
+        with args.output.open(encoding="utf-8") as handle:
+            total = sum(1 for line in handle if line.strip())
     print(f"appended {added} new episode(s); total {total} in {args.output}")
     return 0
 
@@ -210,6 +212,30 @@ def _insights_cli(argv: list[str]) -> int:
     print(
         f"completed {calls} extractor call(s); {len(insights)} active insight(s) in {args.output}"
     )
+    return 0
+
+
+def _view_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m pheragent.evaluation view",
+        description="Build a lightweight, offline HTML trajectory viewer for VS Code or a browser.",
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        default=Path(".pheragent/trajectories"),
+        help="Trajectory root, suite directory, or single run directory.",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Destination HTML file (default: <path>/viewer.html).",
+    )
+    args = parser.parse_args(argv)
+    target, count = build_viewer(args.path, args.output)
+    print(f"wrote viewer for {count} run(s): {target}")
     return 0
 
 

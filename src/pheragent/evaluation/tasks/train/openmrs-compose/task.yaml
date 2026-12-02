@@ -4,7 +4,7 @@ task:
     host using Docker Compose, and verify the web frontend/API responds with
     HTTP 200 on port 8080.
   check:
-    - 'curl -fsS --retry 30 --retry-delay 5 --retry-connrefused -o /dev/null http://localhost:8080/openmrs/health/alive'
+    - 'curl -fsS --retry 30 --retry-delay 5 --retry-all-errors -o /dev/null http://localhost:8080/openmrs/health/alive'
 sources:
   repositories:
     - location: https://github.com/openmrs/openmrs-distro-referenceapplication.git

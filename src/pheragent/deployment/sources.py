@@ -128,7 +128,21 @@ class SourceWorkspace:
             )
         return path
 
-    def workspace_diff(self, workspace: Path) -> str:
+    def workspace_diff(self, workspace: Path, *, max_chars: int = 200_000) -> str:
+        excludes = (
+            ".git",
+            ".pheragent",
+            "node_modules",
+            ".venv",
+            "vendor",
+            "__pycache__",
+            "dist",
+            "build",
+            "target",
+            ".next",
+            ".cache",
+        )
+        exclude_args = [f"--exclude={name}" for name in excludes]
         diffs = []
         for source_id, source in self.sources.items():
             copy = workspace / source_id
@@ -138,8 +152,7 @@ class SourceWorkspace:
                 [
                     "diff",
                     "-ruN",
-                    "--exclude=.git",
-                    "--exclude=.pheragent",
+                    *exclude_args,
                     str(source.path),
                     str(copy),
                 ],
@@ -150,4 +163,7 @@ class SourceWorkspace:
             )
             if result.returncode == 1:
                 diffs.append(result.stdout)
-        return redact_secrets("".join(diffs))
+        combined = redact_secrets("".join(diffs))
+        if len(combined) > max_chars:
+            return combined[:max_chars] + f"\n[workspace diff truncated at {max_chars:,} chars]\n"
+        return combined

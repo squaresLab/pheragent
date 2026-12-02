@@ -7,7 +7,7 @@ for proj in uptime-kuma; do
   fi
   vols=$(docker volume ls -q --filter "label=com.docker.compose.project=$proj")
   if [ -n "$vols" ]; then
-    docker volume rm $vols >/dev/null
+    docker volume rm $vols >/dev/null 2>&1 || true
   fi
 done
 for id in $(docker ps -aq --filter "name=uptime-kuma") $(docker ps -aq --filter "publish=3001"); do

@@ -76,6 +76,8 @@ def test_sandbox_wrap_hides_repo_scrubs_secrets_and_orders_mounts(tmp_path: Path
     secret_repo.mkdir()
     workspace = tmp_path / "run" / "workspace"
     workspace.mkdir(parents=True)
+    actions_dir = tmp_path / "run" / "actions"
+    actions_dir.mkdir(parents=True)
     home_dir = tmp_path / "run" / ".sandbox" / "home"
     home_dir.mkdir(parents=True)
 
@@ -100,6 +102,14 @@ def test_sandbox_wrap_hides_repo_scrubs_secrets_and_orders_mounts(tmp_path: Path
     assert "--die-with-parent" in argv
     assert argv.index("--tmpfs") < argv.index("--bind")
     assert str(secret_repo) in argv
+    # Truncated command output logs in actions/ must be readable (read-only) after hiding repo.
+    ro_actions = [
+        i
+        for i in range(len(argv) - 2)
+        if argv[i : i + 3] == ["--ro-bind", str(actions_dir), str(actions_dir)]
+    ]
+    assert ro_actions
+    assert ro_actions[0] > argv.index(str(secret_repo))
     if Path("/run/user").is_dir():
         assert "/run/user" in argv
     assert argv[-3:] == ["--", "ls", "-la"]

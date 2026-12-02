@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -52,6 +54,15 @@ class InsightBatch(BaseModel):
 
 
 Proposer = Callable[[str, dict], InsightBatch]
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkItem:
+    key: str
+    mode: str
+    source_episodes: tuple[str, ...]
+    source_tasks: tuple[str, ...]
+    evidence: dict
 
 
 def load_insights(path: Path) -> list[Insight]:
@@ -138,51 +149,69 @@ def extract_insights(
     """Run sequential 3-pass ExpeL insight extraction over train episodes.jsonl."""
     episodes = _load_train_episodes(episodes_path)
     state_path = insights_path.with_name(f"{insights_path.stem}-state.json")
+    lineage_path = insights_path.with_name(f"{insights_path.stem}-lineage.jsonl")
     insights = [] if rebuild else load_insights(insights_path)
-    processed: set[str] = set() if rebuild else _load_processed(state_path)
+    if rebuild:
+        generation_id, step, processed = _new_generation_id(), 0, set()
+    else:
+        generation_id, step, processed = _load_state(state_path)
     call = propose or _default_proposer(model)
 
     work_items = _build_passes(episodes, batch_size=batch_size)
     calls_made = 0
-    for key, mode, evidence in work_items:
-        if key in processed:
+    for item in work_items:
+        if item.key in processed:
             continue
         payload = {
-            "mode": mode,
+            "mode": item.mode,
             "max_insights": max_insights,
             "current_insights": [
-                {"index": i, "importance": item.importance, "text": item.text}
-                for i, item in enumerate(insights, start=1)
+                {"index": i, "importance": insight.importance, "text": insight.text}
+                for i, insight in enumerate(insights, start=1)
             ],
-            "evidence": evidence,
+            "evidence": item.evidence,
         }
+        before_count = len(insights)
         batch = call(_EXTRACTOR_INSTRUCTIONS, payload)
         insights = apply_operations(insights, batch.operations)
-        processed.add(key)
+        processed.add(item.key)
+        step += 1
         calls_made += 1
         save_insights(insights_path, insights)
-        _save_processed(state_path, processed)
+        _save_state(state_path, generation_id, step, processed)
+        _append_lineage(
+            lineage_path,
+            generation_id=generation_id,
+            step=step,
+            item=item,
+            model=model,
+            operations=batch.operations,
+            before_count=before_count,
+            insights=insights,
+        )
 
     if not insights_path.exists():
         save_insights(insights_path, insights)
     return insights, calls_made
 
 
-def _build_passes(episodes: Sequence[Episode], *, batch_size: int) -> list[tuple[str, str, dict]]:
+def _build_passes(episodes: Sequence[Episode], *, batch_size: int) -> list[_WorkItem]:
     usable = [ep for ep in episodes if ep.outcome != "infra_failure"]
     successes = [ep for ep in usable if ep.outcome == "verified_success"]
     failures = [ep for ep in usable if ep.outcome == "agent_failure"]
-    work: list[tuple[str, str, dict]] = []
+    work: list[_WorkItem] = []
 
     # Pass 1: Proven intra-trajectory repair spans (verified_success only).
     for ep in successes:
         spans = extract_repair_spans(ep.action_trace, window=6)
         if spans:
             work.append(
-                (
-                    f"repair:{ep.episode_id}",
-                    "intra_trajectory_repair",
-                    {
+                _WorkItem(
+                    key=f"repair:{ep.episode_id}",
+                    mode="intra_trajectory_repair",
+                    source_episodes=(ep.episode_id,),
+                    source_tasks=(ep.task_name,),
+                    evidence={
                         "environment": ep.environment,
                         "tools_used": ep.tools_used,
                         "repair_spans": [[s.model_dump() for s in span] for span in spans],
@@ -199,10 +228,12 @@ def _build_passes(episodes: Sequence[Episode], *, batch_size: int) -> list[tuple
         succ_ep = succ_by_task.get(fail_ep.task_name)
         if succ_ep:
             work.append(
-                (
-                    f"pair:{fail_ep.episode_id}|{succ_ep.episode_id}",
-                    "fail_success_pair",
-                    {
+                _WorkItem(
+                    key=f"pair:{fail_ep.episode_id}|{succ_ep.episode_id}",
+                    mode="fail_success_pair",
+                    source_episodes=(fail_ep.episode_id, succ_ep.episode_id),
+                    source_tasks=(succ_ep.task_name,),
+                    evidence={
                         "environment": succ_ep.environment,
                         "failed_trace": _compact_trace(fail_ep),
                         "succeeded_trace": _compact_trace(succ_ep),
@@ -218,10 +249,12 @@ def _build_passes(episodes: Sequence[Episode], *, batch_size: int) -> list[tuple
             continue
         ids = ",".join(ep.episode_id for ep in chunk)
         work.append(
-            (
-                f"batch:{ids}",
-                "cross_task_successes",
-                {
+            _WorkItem(
+                key=f"batch:{ids}",
+                mode="cross_task_successes",
+                source_episodes=tuple(ep.episode_id for ep in chunk),
+                source_tasks=tuple(ep.task_name for ep in chunk),
+                evidence={
                     "trajectories": [
                         {
                             "environment": ep.environment,
@@ -267,27 +300,78 @@ def _load_train_episodes(path: Path) -> list[Episode]:
     if not path.is_file():
         raise FileNotFoundError(f"episodes file not found: {path}")
     episodes: list[Episode] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        ep = Episode.model_validate_json(line)
-        if ep.split != "train":
-            raise ValueError(f"refusing non-train episode {ep.episode_id} ({ep.split!r})")
-        episodes.append(ep)
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            ep = Episode.model_validate_json(line)
+            if ep.split != "train":
+                raise ValueError(f"refusing non-train episode {ep.episode_id} ({ep.split!r})")
+            episodes.append(ep)
     return episodes
 
 
-def _load_processed(path: Path) -> set[str]:
+def _new_generation_id() -> str:
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+
+
+def _load_state(path: Path) -> tuple[str, int, set[str]]:
     if not path.is_file():
-        return set()
-    return set(json.loads(path.read_text(encoding="utf-8")).get("processed", []))
+        return _new_generation_id(), 0, set()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    processed = set(data.get("processed", []))
+    generation_id = data.get("generation_id") or _new_generation_id()
+    step = int(data.get("step", len(processed)))
+    return generation_id, step, processed
 
 
-def _save_processed(path: Path, processed: set[str]) -> None:
+def _save_state(path: Path, generation_id: str, step: int, processed: set[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"processed": sorted(processed)}, indent=2) + "\n", encoding="utf-8"
-    )
+    payload = {
+        "generation_id": generation_id,
+        "step": step,
+        "processed": sorted(processed),
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _append_lineage(
+    path: Path,
+    *,
+    generation_id: str,
+    step: int,
+    item: _WorkItem,
+    model: str,
+    operations: Sequence[InsightOp],
+    before_count: int,
+    insights: Sequence[Insight],
+) -> None:
+    """Append one immutable provenance record to insights-lineage.jsonl."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safe_ops = [
+        {
+            "op": op.op,
+            "index": op.index,
+            "text": redact_secrets(op.text.strip()) if op.text else None,
+        }
+        for op in operations
+    ]
+    record = {
+        "generation_id": generation_id,
+        "step": step,
+        "time": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "work_key": item.key,
+        "mode": item.mode,
+        "source_episodes": list(item.source_episodes),
+        "source_tasks": list(item.source_tasks),
+        "model": model,
+        "operations": safe_ops,
+        "before_count": before_count,
+        "after_count": len(insights),
+        "snapshot": [{"importance": ins.importance, "text": ins.text} for ins in insights],
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
 
 
 def _norm(text: str) -> str:

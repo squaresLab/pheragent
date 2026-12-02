@@ -6,8 +6,8 @@ task:
     kf.kobo.local) exposed on HTTP port 8080, and verify the service health
     endpoint and KPI web interface respond successfully.
   check:
-    - 'curl -fsS --retry 25 --retry-delay 3 --retry-connrefused -H "Host: kf.kobo.local" http://localhost:8080/service_health/'
-    - 'curl -fsSL --retry 15 --retry-delay 2 --retry-connrefused -H "Host: kf.kobo.local" -o /dev/null http://localhost:8080/'
+    - 'curl -fsS --retry 25 --retry-delay 3 --retry-all-errors -H "Host: kf.kobo.local" http://localhost:8080/service_health/'
+    - 'curl -fsSL --retry 15 --retry-delay 2 --retry-all-errors -H "Host: kf.kobo.local" -o /dev/null http://localhost:8080/'
 sources:
   repositories:
     - location: https://github.com/kobotoolbox/kobo-install.git

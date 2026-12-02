@@ -29,6 +29,8 @@ Rules for `script`:
 2. Omit read-only exploration (`ls`, `find`, `cat`, `sed -n`, `wc`), `plan.md` edits, and failed or
    superseded commands.
 3. Always use `"$WORKSPACE"` (e.g., `(cd "$WORKSPACE"/repo && ...)`), never absolute per-run paths.
+   Because `runbook.sh` starts in `"$WORKSPACE"` (not inside a repo), every repo-relative file
+   edit (`python3 -c`, `sed`, `cat`) MUST also run inside `(cd "$WORKSPACE"/<repo> && ...)`.
 4. Apply any required repository edits from `workspace_diff` cleanly (for example with `cat <<'EOF'`
    or `python3 -c`). Never hardcode secrets or placeholder passwords; generate random secrets at
    runtime if the deployment requires one (e.g., `openssl rand -hex 32` or `python3 -c`).
@@ -92,11 +94,11 @@ def synthesize_runbook(
 ) -> str:
     """Synthesize a clean runbook body with one LLM call inside a deterministic envelope."""
     diff_path = output / "workspace.diff"
-    workspace_diff = (
-        redact_secrets(diff_path.read_text(encoding="utf-8", errors="replace")[:16_000])
-        if diff_path.is_file()
-        else ""
-    )
+    if diff_path.is_file():
+        with diff_path.open(encoding="utf-8", errors="replace") as handle:
+            workspace_diff = redact_secrets(handle.read(16_000))
+    else:
+        workspace_diff = ""
     payload = {
         "objective": task.task.objective,
         "environment": task.environment.model_dump(exclude={"kubeconfig"}),

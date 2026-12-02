@@ -37,21 +37,22 @@ execution result before making the next decision.
   with verification_events citing the successful post-install verification shell event sequence
   numbers; or set deployed=false with human_action stating the exact human step needed.
 
-Source inspection: use normal file commands. Locate root guidance and follow relevant links.
-Use ["wc", "-l", "file"] to learn a file's length and ["sed", "-n", "1,120p", "file"]
-to read a range. Do not include shell quote characters in argv. A range is not the whole file.
-If output is truncated, the feedback gives the full log path and omitted range;
-read what is missing before deciding that information is absent. Prefer complete high-signal
-files when practical, but do not reread unchanged sections without a new question. Original
-sources remain untouched; commands run in a per-run workspace. working_directory is an ordinary
-path inside it, such as repo-name/deploy, and defaults to the workspace root.
+Source inspection: use standard read-only inspection and search commands over existing files or
+directories to locate entrypoints, configuration, environment variables, and startup instructions
+before reading large files in slices. Do not include shell quote characters or shell pipelines in
+argv. A slice is not the whole file. If output is truncated, the feedback gives the full log path
+and omitted range; read what is missing before deciding that information is absent. Prefer
+high-signal files, and do not reread unchanged sections without a new question. Original sources
+remain untouched; commands run in a per-run workspace. working_directory is an ordinary path
+inside it, such as repo-name/deploy, and defaults to the workspace root.
 
 Verification must use executable checks whose success directly proves the required runtime
 condition. A command that only lists or reports state is not proof merely because it exits zero;
 interpret its output and prefer a predicate that exits nonzero when the condition is absent.
-Before finishing with deployed=true, let transient starting, pending, or unknown states settle,
-verify each required component is ready, and verify intended user-visible or health behavior when
-available. One healthy endpoint does not prove that an aggregate system is deployed.
+Before finishing with deployed=true, let transient starting, pending, or unknown states settle
+with bounded waits (e.g., 60 to 120 seconds before inspecting logs), verify each required
+component is ready, and verify intended user-visible or health behavior when available. One
+healthy endpoint does not prove that an aggregate system is deployed.
 
 Complete the task's deliverables; repository guidance explains how but does not replace the
 task. Prefer repository-defined entrypoints. Preserve successful repairs as short reusable

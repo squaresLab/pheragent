@@ -31,6 +31,7 @@ class RunMetrics(BaseModel):
     runbook_replay_pass: bool | None = None
     replay_exit_code: int | None = None
     replay_duration_seconds: float | None = None
+    replay_error: str | None = None
     false_positive: bool | None = None
     runbook_gap_count: int = 0
     cycles: int = 0
@@ -226,6 +227,7 @@ def evaluate_run(
     replay_pass: bool | None = None
     replay_exit_code: int | None = None
     replay_duration: float | None = None
+    replay_error: str | None = None
 
     if verify and task is not None:
         check_cwd = run_dir / "workspace" if (run_dir / "workspace").is_dir() else run_dir
@@ -242,6 +244,7 @@ def evaluate_run(
         replay_pass = outcome.passed
         replay_exit_code = outcome.exit_code
         replay_duration = outcome.duration_seconds
+        replay_error = outcome.error
         if check_pass is None and outcome.check is not None:
             check_pass = outcome.check.passed
 
@@ -261,6 +264,7 @@ def evaluate_run(
         runbook_replay_pass=replay_pass,
         replay_exit_code=replay_exit_code,
         replay_duration_seconds=replay_duration,
+        replay_error=replay_error,
         false_positive=false_positive,
         runbook_gap_count=_count_runbook_gaps(runbook_text),
         cycles=cycles,

@@ -1,0 +1,13 @@
+name: train-phase3-vm
+model: gpt-5.6-terra
+trials: 3
+replay: true
+sandbox: true
+reflexion: true
+timeout: 2700
+tasks:
+  - name: opentelemetry-demo
+    task: src/pheragent/evaluation/tasks/train/opentelemetry-demo/task.yaml
+  # Add opencrvs-k8s once its task.check is defined and kind/k3s context 'opencrvs' is created on the VM.
+variants:
+  baseline: [plan, recent_history:10, repeat_guard:3, budget]

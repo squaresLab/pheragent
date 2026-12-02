@@ -4,8 +4,8 @@ task:
     Inspect the sources and current runtime, choose the next useful action,
     and verify the application and its required dependencies are working.
   check:
-    - 'curl -fsS --retry 20 --retry-delay 3 --retry-connrefused http://localhost:3000/api/heartbeat'
-    - 'curl -fsS --retry 10 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:3000/'
+    - 'curl -fsS --retry 20 --retry-delay 3 --retry-all-errors http://localhost:3000/api/heartbeat'
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-all-errors -o /dev/null http://localhost:3000/'
 sources:
   repositories:
     - location: https://github.com/umami-software/umami.git

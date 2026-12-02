@@ -14,6 +14,7 @@ from ..deployment.redaction import redact_secrets
 
 _FORBIDDEN_SPLITS = {"val", "test"}
 _EXCERPT_LIMIT = 600
+_DIFF_LIMIT = 8_000
 
 
 class ActionStep(BaseModel):
@@ -65,9 +66,7 @@ def extract_episode(run_dir: Path) -> Episode:
     task_name = str(metrics.get("task_name") or _infer_task_name(run_dir.name))
     environment = str((task_data.get("environment") or {}).get("type") or "shell")
     diff_path = run_dir / "workspace.diff"
-    workspace_diff = (
-        redact_secrets(diff_path.read_text(encoding="utf-8")) if diff_path.is_file() else ""
-    )
+    workspace_diff = _read_bounded_diff(diff_path)
 
     return Episode(
         episode_id=f"{run_dir.parent.name}/{run_dir.name}",
@@ -211,11 +210,23 @@ def _load_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _read_bounded_diff(path: Path, *, limit: int = _DIFF_LIMIT) -> str:
+    if not path.is_file():
+        return ""
+    with path.open(encoding="utf-8", errors="replace") as handle:
+        raw = handle.read(limit + 1)
+    clean = redact_secrets(raw)
+    if len(clean) <= limit:
+        return clean
+    return clean[:limit] + f"\n[workspace diff truncated at {limit:,} chars]\n"
+
+
 def _load_seen_ids(path: Path) -> set[str]:
     if not path.is_file():
         return set()
     seen: set[str] = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            seen.add(json.loads(line)["episode_id"])
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if line.strip():
+                seen.add(json.loads(line)["episode_id"])
     return seen

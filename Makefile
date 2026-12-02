@@ -1,4 +1,4 @@
-.PHONY: test eval episodes insights
+.PHONY: test eval episodes insights view
 
 test:
 	uv run pytest -q && uv run ruff check src/ tests/
@@ -12,3 +12,6 @@ episodes:
 
 insights:
 	uv run --env-file .env python -m pheragent.evaluation insights
+
+view:
+	uv run python -m pheragent.evaluation view

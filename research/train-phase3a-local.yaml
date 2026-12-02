@@ -1,0 +1,14 @@
+name: train-phase3a-local
+model: gpt-5.6-terra
+trials: 3
+replay: true
+sandbox: true
+reflexion: true
+timeout: 2100
+tasks:
+  - name: openmrs-compose
+    task: src/pheragent/evaluation/tasks/train/openmrs-compose/task.yaml
+  - name: kobotoolbox-compose
+    task: src/pheragent/evaluation/tasks/train/kobotoolbox-compose/task.yaml
+variants:
+  baseline: [plan, recent_history:10, repeat_guard:3, budget]

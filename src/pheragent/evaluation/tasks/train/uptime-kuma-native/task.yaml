@@ -4,7 +4,7 @@ task:
     the repository's non-Docker instructions) running in the background on port
     3001, and verify the web UI responds with HTTP 200.
   check:
-    - 'curl -fsS --retry 20 --retry-delay 3 --retry-connrefused -o /dev/null http://localhost:3001/'
+    - 'curl -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null http://localhost:3001/'
 sources:
   repositories:
     - location: https://github.com/louislam/uptime-kuma.git

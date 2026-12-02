@@ -129,6 +129,7 @@ class Sandbox:
                 "or pass --no-sandbox"
             )
         resolved_workspace = workspace.resolve()
+        (resolved_workspace.parent / "actions").mkdir(parents=True, exist_ok=True)
         sandbox_root = resolved_workspace.parent / ".sandbox"
         home_dir = sandbox_root / "home"
         home_dir.mkdir(parents=True, exist_ok=True)
@@ -172,6 +173,9 @@ class Sandbox:
         if Path("/run/user").is_dir():
             argv.extend(["--tmpfs", "/run/user"])
         argv.extend(["--bind", str(self.workspace), str(self.workspace)])
+        actions_dir = self.workspace.parent / "actions"
+        if actions_dir.is_dir():
+            argv.extend(["--ro-bind", str(actions_dir), str(actions_dir)])
         argv.extend(["--bind", str(self.home_dir), str(self.home_dir)])
         if self.kubeconfig:
             argv.extend(["--ro-bind", str(self.kubeconfig), str(self.kubeconfig)])
