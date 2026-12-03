@@ -7,14 +7,15 @@ for proj in openhim-core-js openhim; do
   fi
   vols=$(docker volume ls -q --filter "label=com.docker.compose.project=$proj")
   if [ -n "$vols" ]; then
-    docker volume rm $vols >/dev/null
+    docker volume rm $vols >/dev/null 2>&1 || true
   fi
   nets=$(docker network ls -q --filter "label=com.docker.compose.project=$proj")
   if [ -n "$nets" ]; then
-    docker network rm $nets >/dev/null
+    docker network rm $nets >/dev/null 2>&1 || true
   fi
 done
-by_name=$(docker ps -aq --filter "name=openhim-core")
-if [ -n "$by_name" ]; then
-  docker rm -f $by_name >/dev/null
-fi
+for id in $(docker ps -aq --filter "name=openhim-core") $(docker ps -aq --filter "publish=8080"); do
+  if [ -n "$id" ]; then
+    docker rm -f "$id" >/dev/null 2>&1 || true
+  fi
+done

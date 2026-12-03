@@ -4,8 +4,8 @@ task:
     data volume, exposing the S3 API on port 9000 and the web console on port
     9001, and verify the liveness health endpoint returns HTTP 200.
   check:
-    - 'curl -fsS --retry 15 --retry-delay 2 --retry-connrefused http://localhost:9000/minio/health/live'
-    - 'curl -fsS --retry 10 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:9001/'
+    - 'curl -fsS --retry 15 --retry-delay 2 --retry-all-errors http://localhost:9000/minio/health/live'
+    - 'curl -fsS --retry 10 --retry-delay 2 --retry-all-errors -o /dev/null http://localhost:9001/'
 sources:
   repositories:
     - location: https://github.com/minio/minio.git

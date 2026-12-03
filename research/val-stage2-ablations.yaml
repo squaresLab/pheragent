@@ -1,0 +1,23 @@
+name: val-stage2-ablations
+model: gpt-5.6-terra
+trials: 3
+replay: true
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  - name: minio-docker
+    task: src/pheragent/evaluation/tasks/val/minio-docker/task.yaml
+  - name: openhim-compose
+    task: src/pheragent/evaluation/tasks/val/openhim-compose/task.yaml
+  - name: odk-central-compose
+    task: src/pheragent/evaluation/tasks/val/odk-central-compose/task.yaml
+  - name: cloudnativepg-k8s
+    task: src/pheragent/evaluation/tasks/val/cloudnativepg-k8s/task.yaml
+  - name: cloudnativepg-k8s-helm
+    task: src/pheragent/evaluation/tasks/val/cloudnativepg-k8s-helm/task.yaml
+variants:
+  no-plan: [recent_history:10, repeat_guard:3, budget]
+  memory-3: [plan, recent_history:3, repeat_guard:3, budget]
+  memory-5: [plan, recent_history:5, repeat_guard:3, budget]
+  memory-15: [plan, recent_history:15, repeat_guard:3, budget]

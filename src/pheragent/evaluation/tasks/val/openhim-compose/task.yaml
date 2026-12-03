@@ -4,7 +4,7 @@ task:
     repository's Docker Compose setup and verify the core API heartbeat
     endpoint on port 8080 is healthy.
   check:
-    - 'curl -kfsS --retry 20 --retry-delay 3 --retry-connrefused https://localhost:8080/heartbeat'
+    - 'curl -kfsS --retry 20 --retry-delay 3 --retry-all-errors https://localhost:8080/heartbeat'
 sources:
   repositories:
     - location: https://github.com/jembi/openhim-core-js.git

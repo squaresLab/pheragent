@@ -4,8 +4,8 @@ task:
     TLS (localhost) according to the repository documentation, and verify the
     web frontend and version endpoint are reachable over HTTPS.
   check:
-    - 'curl -kfsS --retry 20 --retry-delay 3 --retry-connrefused https://localhost/version.txt'
-    - 'curl -kfsS --retry 10 --retry-delay 2 --retry-connrefused -o /dev/null https://localhost/'
+    - 'curl -kfsS --retry 20 --retry-delay 3 --retry-all-errors https://localhost/version.txt'
+    - 'curl -kfsS --retry 10 --retry-delay 2 --retry-all-errors -o /dev/null https://localhost/'
 sources:
   repositories:
     - location: https://github.com/getodk/central.git

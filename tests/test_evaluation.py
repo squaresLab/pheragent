@@ -906,3 +906,76 @@ def test_timing_breakdown_separates_llm_thinking_and_shell_execution() -> None:
     llm_s, shell_s = timing_breakdown(events)
     assert llm_s == 10.0
     assert shell_s == 3.5
+
+
+def test_run_suite_resumes_by_skipping_completed_trials_and_cleaning_partials(
+    tmp_path: Path,
+) -> None:
+    from pheragent.deployment.task import Decision
+
+    task_dir = tmp_path / "demo"
+    (task_dir / "app").mkdir(parents=True)
+    (task_dir / "task.yaml").write_text(
+        "task:\n  objective: Deploy app\n  check: ['test -f app/ok']\n"
+        "sources:\n  repositories: ['app']\nenvironment:\n  type: shell\n"
+        "budgets:\n  max_cycles: 4\n",
+        encoding="utf-8",
+    )
+    suite_file = tmp_path / "suite.yaml"
+    suite_file.write_text(
+        f"name: resume-demo\ntrials: 2\nreplay: false\nsandbox: false\n"
+        f"tasks:\n  - name: app\n    task: {task_dir / 'task.yaml'}\n"
+        f"variants:\n  base: [recent_history:5]\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "suite-out"
+    # Pre-populate trial 1 as already completed and trial 2 as an interrupted partial dir.
+    t1_dir = out_dir / "base__app__t1"
+    t1_dir.mkdir(parents=True)
+    cached = RunMetrics(
+        run_name="base__app__t1",
+        task_name="app",
+        status="SUCCESS",
+        check_pass=True,
+        cycles=2,
+        total_tokens=1000,
+    )
+    (t1_dir / "eval-metrics.json").write_text(cached.model_dump_json(), encoding="utf-8")
+
+    t2_dir = out_dir / "base__app__t2"
+    t2_dir.mkdir(parents=True)
+    (t2_dir / "stale.tmp").write_text("partial crash artifact", encoding="utf-8")
+
+    calls: list[int] = []
+
+    def decide(payload: dict, iteration: int) -> tuple[Decision, dict]:
+        calls.append(iteration)
+        if iteration == 1:
+            return (
+                Decision(
+                    reason="mark deployed",
+                    action="shell",
+                    command=["touch", "app/ok"],
+                ),
+                {"total_tokens": 500},
+            )
+        return (
+            Decision(
+                reason="verified",
+                action="finish",
+                deployed=True,
+                verification_events=[payload["recent_history"][-1]["result"]["event_sequence"]],
+            ),
+            {"total_tokens": 500},
+        )
+
+    result = run_suite(suite_file, out_dir, decide=decide, sandbox=False)
+
+    # Trial 1 was skipped (decide called only for trial 2); stale crash file was cleaned.
+    assert len(calls) == 2
+    assert not (t2_dir / "stale.tmp").exists()
+    assert [r.run_name for r in result.runs] == ["base__app__t1", "base__app__t2"]
+    assert all(r.status == "SUCCESS" and r.check_pass is True for r in result.runs)
+    assert result.aggregates[0].trials == 2
+    assert result.aggregates[0].successes == 2

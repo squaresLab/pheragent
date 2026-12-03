@@ -104,6 +104,24 @@ def run_suite(
             teardown = _resolve_script(task_spec.teardown, task_path, "teardown.sh")
             reflections: list[str] = []
             for trial in range(1, active_trials + 1):
+                run_name = f"{variant_name}__{task_spec.name}__t{trial}"
+                run_dir = root / run_name
+                cached = _load_completed_run(run_dir)
+                if cached is not None:
+                    console.notice("info", f"Skipping completed {run_name} ({cached.status})")
+                    variant_runs.append(cached)
+                    all_runs.append(cached)
+                    if suite.reflexion:
+                        if cached.status == "SUCCESS" and cached.check_pass is True:
+                            break
+                        refl_path = run_dir / "reflection.txt"
+                        if refl_path.is_file():
+                            note = refl_path.read_text(encoding="utf-8").strip()
+                            if note:
+                                reflections.append(note)
+                    continue
+                if run_dir.exists():
+                    shutil.rmtree(run_dir)
                 console.notice(
                     "info",
                     (
@@ -134,8 +152,6 @@ def run_suite(
                         )
                 if teardown or setup:
                     _assert_clean_target(task_path, task_spec.name, cwd=suite_path.parent)
-                run_name = f"{variant_name}__{task_spec.name}__t{trial}"
-                run_dir = root / run_name
                 components = resolve_components(component_specs)
                 if suite.reflexion and reflections:
                     components = (*components, ReflectionComponent(reflections))
@@ -195,7 +211,7 @@ def run_suite(
                     console.notice(
                         "error",
                         f"suite stopped early: {stop_reason}",
-                        hint="Top up API credits, then re-run remaining tasks.",
+                        hint=f"Top up API credits, then resume with --output {root}",
                     )
                     break
                 if suite.reflexion:
@@ -252,6 +268,14 @@ def _report_eval_summary(task_name: str, metrics: RunMetrics) -> None:
         "VERIFIED PASS" if verified else "FAIL",
         {"task": task_name, "check": check_label, "replay": replay_label},
     )
+
+
+def _load_completed_run(run_dir: Path) -> RunMetrics | None:
+    """Return persisted metrics for a finished trial, or None if not yet evaluated."""
+    metrics_path = run_dir / "eval-metrics.json"
+    if not metrics_path.is_file():
+        return None
+    return RunMetrics.model_validate_json(metrics_path.read_text(encoding="utf-8"))
 
 
 def _assert_clean_target(task_path: Path, task_name: str, *, cwd: Path) -> None:
