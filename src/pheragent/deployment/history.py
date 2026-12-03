@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from .redaction import redact_secrets
-from .task import DeploymentTask, TaskInput
+from .task import DeploymentTask
 from .telemetry import record_event
 
 
@@ -71,9 +71,7 @@ def _quote_runbook_arg(part: str, workspace_prefix: str) -> str:
     return shlex.quote(part)
 
 
-def _runbook_command(
-    event: dict, run_dir: Path, stdin_name: str | None, inputs: dict[str, TaskInput]
-) -> str | None:
+def _runbook_command(event: dict, run_dir: Path) -> str | None:
     workspace_prefix = str((run_dir / "workspace").resolve())
     directory = event.get("working_directory") or "."
     dir_path = Path(directory)
@@ -91,18 +89,8 @@ def _runbook_command(
         str(run_dir) in part or "[REDACTED]" in part for part in quoted_parts
     ):
         return None
-    prefix = ""
-    if stdin_name:
-        item = inputs.get(stdin_name)
-        if item and item.from_file:
-            prefix = f'cat "${stdin_name}_FILE" | '
-        else:
-            variable = item.from_env if item and item.from_env else stdin_name
-            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
-                return None
-            prefix = f'printf "%s\\n" "${variable}" | '
     joined = " ".join(quoted_parts)
-    line = f'(cd "$WORKSPACE"/{shlex.quote(directory)} && {prefix}{joined})'
+    line = f'(cd "$WORKSPACE"/{shlex.quote(directory)} && {joined})'
     return line if redact_secrets(line) == line else None
 
 
@@ -191,9 +179,7 @@ class RunHistory:
                 plan = event["content"]
         return plan
 
-    def runbook_header(
-        self, task: DeploymentTask, *, used_stdin: set[str] | None = None
-    ) -> tuple[list[str], list[str]]:
+    def runbook_header(self, task: DeploymentTask) -> tuple[list[str], list[str]]:
         """Build the deterministic runbook header (target guards, pinned sources, inputs)."""
         events = self.events()
         inputs = task.inputs
@@ -249,7 +235,7 @@ class RunHistory:
             if event["event"] == "decision" and event["value"].get("action") == "ask"
             for item in event["value"].get("required_inputs", [])
         }
-        for name in sorted(set(inputs) | (used_stdin or set())):
+        for name in sorted(inputs):
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
                 gaps.append(f"Input name cannot be used in a shell script: {name}")
                 continue
@@ -304,9 +290,7 @@ class RunHistory:
             for event in events
             if event["event"] == "decision" and "iteration" in event
         }
-        inputs = task.inputs
         gaps: list[str] = []
-        used_stdin: set[str] = set()
         body: list[str] = ["", "# Deployment and component checks"]
 
         def add_command(sequence: int, label: str) -> None:
@@ -314,13 +298,10 @@ class RunHistory:
             if not event or event.get("exit_code") != 0:
                 gaps.append(f"{label} has no successful command at event {sequence}")
                 return
-            stdin_name = decisions.get(event.get("iteration"), {}).get("stdin_input")
-            command = _runbook_command(event, self.path.parent, stdin_name, inputs)
+            command = _runbook_command(event, self.path.parent)
             if command is None:
                 gaps.append(f"{label} command at event {sequence} is not portable")
             else:
-                if stdin_name:
-                    used_stdin.add(stdin_name)
                 if event.get("result", {}).get("policy", "").startswith("high_risk_approval"):
                     body.extend(
                         [
@@ -399,7 +380,7 @@ class RunHistory:
                 add_command(sequence, component["component"])
             previous_record = component["sequence"]
 
-        lines, header_gaps = self.runbook_header(task, used_stdin=used_stdin)
+        lines, header_gaps = self.runbook_header(task)
         gaps = [*header_gaps, *gaps]
         lines.extend(body)
         lines.extend(self.runbook_footer(task))

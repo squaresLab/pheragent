@@ -40,19 +40,6 @@ def missing_inputs(state: dict, requests: list[InputRequest]) -> list[InputReque
     return [request for request in requests if request.name in missing]
 
 
-def input_value(task: DeploymentTask, name: str, base: Path) -> tuple[str, bool]:
-    item = task.inputs[name]
-    if item.value is not None:
-        value = item.value
-    elif item.from_env is not None:
-        value = os.environ[item.from_env]
-    else:
-        path = item.from_file or Path()
-        path = path if path.is_absolute() else base / path
-        value = path.read_text(encoding="utf-8")
-    return value if value.endswith("\n") else value + "\n", item.sensitive
-
-
 def prompt_for_inputs(
     task: DeploymentTask,
     state: dict,
@@ -92,35 +79,3 @@ def prompt_for_inputs(
             }
         provided.append(name)
     return provided
-
-
-def choose_option(reason: str, options: list[str]) -> str | None:
-    if not sys.stdin.isatty():
-        return None
-    print(f"{reason}\nChoose a route:", flush=True)
-    for index, option in enumerate(options, 1):
-        print(f"  {index}. {option}", flush=True)
-    try:
-        answer = input("Choice [number, or n to stop]: ").strip()
-    except EOFError:
-        return None
-    if answer not in {str(index) for index in range(1, len(options) + 1)}:
-        return None
-    return options[int(answer) - 1]
-
-
-def confirm_source(location: str, evidence: list[str], reason: str) -> bool:
-    print(
-        "Approve deployment source?\n"
-        f"Source: {location}\n"
-        f"Referenced by: {', '.join(evidence)}\n"
-        f"Reason: {reason}\n"
-        "Access: read-only clone; commands still require separate approval\n"
-        "[y/N] ",
-        end="",
-        flush=True,
-    )
-    try:
-        return input().strip().casefold() == "y"
-    except EOFError:
-        return False

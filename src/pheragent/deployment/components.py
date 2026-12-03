@@ -33,7 +33,7 @@ a window, not the complete run record."""
 _BUDGET_INSTRUCTIONS = """Budget finalization:
 The final request is reserved for finalization. With one request left, do not run another shell
 command: emit finish with deployed=true and verification_events if verified, or deployed=false
-with the required human_action so the generated report preserves the result."""
+with reason stating what is blocked and the required human step."""
 
 _REFLECTION_INSTRUCTIONS = """Past reflections from earlier failed attempts on this task:
 Review past_reflections before acting. Avoid repeating the failed approaches diagnosed there
@@ -159,7 +159,7 @@ class RepeatGuardComponent(HarnessComponent):
             result["repeat_limit"] = (
                 f"This command produced the same result {self.limit} times. "
                 "Change the state or approach, "
-                "or finish with deployed=false and state the required human_action."
+                "or finish with deployed=false and explain the required human step in reason."
             )
 
 
@@ -179,7 +179,8 @@ class BudgetComponent(HarnessComponent):
         if ctx.requests_left == 1:
             payload["finalization"] = (
                 "Final request: emit finish now with deployed=true and verification_events "
-                "or deployed=false and human_action. Do not run another shell command."
+                "or deployed=false with reason stating the required human step. "
+                "Do not run another shell command."
             )
 
 

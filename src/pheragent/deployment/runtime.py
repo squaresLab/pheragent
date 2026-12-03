@@ -144,8 +144,6 @@ def _stream_command(
     *,
     cwd: Path | None,
     timeout: int,
-    stdin_value: str | None,
-    stdin_sensitive: bool,
     log_path: Path,
     sandbox: Sandbox | None = None,
     output_limit: int = 8_000,
@@ -158,11 +156,6 @@ def _stream_command(
     if sandbox is not None:
         exec_command, env = sandbox.wrap(command, env, cwd=cwd)
         exec_cwd = None
-    secret = stdin_value.rstrip("\n") if stdin_sensitive and stdin_value else ""
-
-    def safe(text: str) -> str:
-        text = redact_secrets(text)
-        return text.replace(secret, "[REDACTED INPUT]") if secret else text
 
     started = time.monotonic()
     try:
@@ -170,7 +163,7 @@ def _stream_command(
             exec_command,
             cwd=exec_cwd,
             env=env,
-            stdin=subprocess.PIPE if stdin_value is not None else subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -179,13 +172,10 @@ def _stream_command(
         return {
             "exit_code": None,
             "stdout": "",
-            "stderr": safe(str(exc)),
+            "stderr": redact_secrets(str(exc)),
             "duration_seconds": round(time.monotonic() - started, 2),
             "timed_out": False,
         }
-    if process.stdin:
-        process.stdin.write((stdin_value or "").encode("utf-8"))
-        process.stdin.close()
 
     assert process.stdout is not None
     stdout_fd = process.stdout.fileno()
@@ -196,12 +186,16 @@ def _stream_command(
     finished = timed_out = False
     exited_at: float | None = None
     verbose = console.verbose
-    phase_cm = nullcontext() if verbose else console.phase(f"Running: {safe(shlex.join(command))}")
+    phase_cm = (
+        nullcontext()
+        if verbose
+        else console.phase(f"Running: {redact_secrets(shlex.join(command))}")
+    )
     with log_path.open("a", encoding="utf-8") as log, phase_cm as phase:
 
         def consume(line: str) -> None:
             nonlocal head, tail, output_characters, output_lines
-            line = safe(line)
+            line = redact_secrets(line)
             if verbose:
                 print(line, end="", file=sys.stderr, flush=True)
             elif phase is not None:
@@ -476,8 +470,6 @@ def execute_command(
     *,
     enabled: bool,
     timeout: int,
-    stdin_value: str | None = None,
-    stdin_sensitive: bool = False,
     log_path: Path,
     sandbox: Sandbox | None = None,
     on_event: Callable[[str, dict], None] | None = None,
@@ -534,8 +526,6 @@ def execute_command(
         task,
         cwd=cwd,
         timeout=timeout,
-        stdin_value=stdin_value,
-        stdin_sensitive=stdin_sensitive,
         log_path=log_path,
         sandbox=sandbox,
     )

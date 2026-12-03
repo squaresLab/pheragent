@@ -11,7 +11,7 @@ from pathlib import Path
 from .components import HarnessComponent, TurnContext, build_instructions, default_components
 from .console import console, format_duration
 from .history import RunHistory
-from .interaction import input_state, input_value, missing_inputs, prompt_for_inputs
+from .interaction import input_state, missing_inputs, prompt_for_inputs
 from .llm import LLMClient, LLMError, check_credentials
 from .redaction import redact_secrets
 from .runbook import synthesize_runbook
@@ -32,10 +32,11 @@ Do NOT output multiple JSON objects, a list of decisions, or future steps. Wait 
 execution result before making the next decision.
 - shell: run one ordinary argv command such as ls, find, rg, wc, sed, git, docker, kubectl,
   helm, terraform, ansible, make, or a repository script. Commands are argv, not shell pipelines.
-- ask: request one atomic external value. Use a stable input name and mark secrets sensitive.
+- ask: request one atomic external user-owned value that cannot be generated locally. Use a stable
+  input name and mark secrets sensitive; generate fresh local secrets yourself instead of asking.
 - finish: end the run once the deployment is verified or confirmed blocked. Set deployed=true
   with verification_events citing the successful post-install verification shell event sequence
-  numbers; or set deployed=false with human_action stating the exact human step needed.
+  numbers; or set deployed=false with reason stating what is blocked and the human step needed.
 
 Source inspection: use standard read-only inspection and search commands over existing files or
 directories to locate entrypoints, configuration, environment variables, and startup instructions
@@ -329,7 +330,6 @@ def run_deployment_agent(
                 "reason": decision.reason,
                 "evidence_events": decision.verification_events,
                 "verification_events": decision.verification_events,
-                "human_action": decision.human_action,
             }
             components["deployment"] = outcome
             history.append(
@@ -340,7 +340,6 @@ def run_deployment_agent(
                 reason=decision.reason,
                 evidence_events=decision.verification_events,
                 verification_events=decision.verification_events,
-                human_action=decision.human_action,
             )
             history.append(
                 "finish_result", iteration=iteration, result={"status": "finished", **outcome}
@@ -390,25 +389,6 @@ def run_deployment_agent(
             history.append("input_result", iteration=iteration, result=latest_feedback)
             continue
 
-        stdin_value = None
-        stdin_sensitive = False
-        if decision.stdin_input:
-            if not inputs.get(decision.stdin_input, {}).get("available"):
-                latest_feedback = {
-                    "status": "needs_revision",
-                    "reason": f"stdin input is unavailable: {decision.stdin_input}",
-                }
-                history.append("shell_result", iteration=iteration, result=latest_feedback)
-                console.step(
-                    iteration,
-                    task.budgets.max_cycles,
-                    "shell",
-                    redact_secrets(latest_feedback["reason"]),
-                    ok=False,
-                )
-                continue
-            stdin_value, stdin_sensitive = input_value(task, decision.stdin_input, task_path.parent)
-
         for component in active_components:
             component.before_shell(ctx)
         result = execute_command(
@@ -418,8 +398,6 @@ def run_deployment_agent(
             output / "workspace",
             enabled=execute,
             timeout=max(1, min(1800, int(remaining_seconds))),
-            stdin_value=stdin_value,
-            stdin_sensitive=stdin_sensitive,
             log_path=output / "actions" / f"{iteration:04d}.log",
             sandbox=active_sandbox,
             on_event=lambda event, data, _iteration=iteration: history.append(

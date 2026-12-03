@@ -94,9 +94,7 @@ class Decision(StrictModel):
     working_directory: str | None = None
     deployed: bool | None = None
     verification_events: list[int] = Field(default_factory=list)
-    human_action: str | None = None
     required_inputs: list[InputRequest] = Field(default_factory=list)
-    stdin_input: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
 
     @model_validator(mode="after")
     def validate_action(self) -> Decision:

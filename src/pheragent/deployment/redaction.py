@@ -6,23 +6,42 @@ _SENSITIVE_NAME = (
     r"(?:password|passwd|secret|private[_-]?key|token|access[_-]?key|client[_-]?secret|"
     r"authorization)"
 )
+# Use horizontal whitespace [ \t] (never \s) so key-value matching cannot cross newlines into
+# subsequent shell commands (e.g., `export MINIO_ROOT_PASSWORD\ndocker run ... -p 9000:9000`).
 _KEY_VALUE_PATTERN = re.compile(
-    rf"(?im)^(?P<prefix>[+-]?\s*(?:export\s+|-\s+)?[A-Za-z0-9_.\s-]*{_SENSITIVE_NAME}"
-    r"[A-Za-z0-9_.\s-]*\s*[:=]\s*)"
-    r"(?P<value>[^\n#]*)(?P<suffix>\s*(?:#.*)?)$"
+    rf"(?im)^(?P<prefix>[+-]?[ \t]*(?:export[ \t]+|-[ \t]+)?[A-Za-z0-9_.-]*{_SENSITIVE_NAME}"
+    r"[A-Za-z0-9_.-]*[ \t]*[:=][ \t]*)"
+    r"(?P<value>[^\n#]*)(?P<suffix>[ \t]*(?:#.*)?)$"
 )
-_FLAG_PATTERN = re.compile(rf"(?i)(?P<prefix>--{_SENSITIVE_NAME}(?:=|\s+))(?P<value>[^\s]+)")
+# Redact inline shell env assignments (e.g., `-e MINIO_ROOT_PASSWORD=secret`) without crossing
+# whitespace or touching sed/python code strings that precede the key with punctuation.
+_INLINE_ENV_PATTERN = re.compile(
+    rf"(?i)(?:(?<=^)|(?<=[ \t]))"
+    rf"(?P<prefix>(?:(?:-e|--env)[ \t]+)?[A-Za-z0-9_]*{_SENSITIVE_NAME}[A-Za-z0-9_]*=)"
+    r"""(?P<value>\$\([^)\n]*\)|"[^"\n]*"|'[^'\n]*'|[^\s"'`]+)"""
+)
+_FLAG_PATTERN = re.compile(rf"(?i)(?P<prefix>--{_SENSITIVE_NAME}(?:=|[ \t]+))(?P<value>[^\s]+)")
 _JSON_SECRET_PATTERN = re.compile(
     rf'(?i)(?P<prefix>"[^"\\]*{_SENSITIVE_NAME}[^"\\]*"\s*:\s*")'
     r'(?P<value>(?:\\.|[^"\\])*)"'
 )
 _REFERENCE_PATTERN = re.compile(r"^(?:\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>|\$[A-Za-z_][A-Za-z0-9_]*)$")
+# Exempt only non-literal runtime secret generators (never arbitrary `$(echo secret)`).
+_RUNTIME_GENERATOR_PATTERN = re.compile(
+    r"^\$\((?:"
+    r"openssl[ \t]+rand\b[^)\n]*|"
+    r"uuidgen(?:\b[^)\n]*)?|"
+    r"pwgen\b[^)\n]*|"
+    r"(?:head|tr)\b[^)\n]*/dev/urandom[^)\n]*|"
+    r"python3?[ \t]+-c[ \t]+['\"][^'\n\"]*secrets\.token_[^'\n\"]*['\"]"
+    r")\)$"
+)
 _PRIVATE_KEY_BLOCK_PATTERN = re.compile(
     r"-----BEGIN [^-\n]*PRIVATE KEY-----.*?-----END [^-\n]*PRIVATE KEY-----",
     re.DOTALL,
 )
 _QUERY_SECRET_PATTERN = re.compile(rf"(?i)(?P<prefix>[?&]{_SENSITIVE_NAME}=)(?P<value>[^&\s]+)")
-_BEARER_PATTERN = re.compile(r"(?i)(?P<prefix>\bBearer\s+)(?P<value>[^\s]+)")
+_BEARER_PATTERN = re.compile(r"(?i)(?P<prefix>\bBearer[ \t]+)(?P<value>[^\s]+)")
 _JWT_PATTERN = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 _AWS_ACCESS_KEY_PATTERN = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 _URL_USERINFO_PATTERN = re.compile(r"(?P<scheme>https?://)[^/\s@]+@", re.IGNORECASE)
@@ -32,6 +51,7 @@ def redact_secrets(text: str) -> str:
     redacted = _PRIVATE_KEY_BLOCK_PATTERN.sub("[REDACTED PRIVATE KEY]", text)
     redacted = _JSON_SECRET_PATTERN.sub(_replace_json_value, redacted)
     redacted = _KEY_VALUE_PATTERN.sub(_replace_key_value, redacted)
+    redacted = _INLINE_ENV_PATTERN.sub(_replace_flag, redacted)
     redacted = _FLAG_PATTERN.sub(_replace_flag, redacted)
     redacted = _QUERY_SECRET_PATTERN.sub(_replace_flag, redacted)
     redacted = _BEARER_PATTERN.sub(_replace_flag, redacted)
@@ -40,16 +60,22 @@ def redact_secrets(text: str) -> str:
     return _AWS_ACCESS_KEY_PATTERN.sub("[REDACTED ACCESS KEY]", redacted)
 
 
+def _is_non_literal(value: str) -> bool:
+    return bool(
+        _REFERENCE_PATTERN.fullmatch(value) or _RUNTIME_GENERATOR_PATTERN.fullmatch(value)
+    )
+
+
 def _replace_key_value(match: re.Match[str]) -> str:
     value = match.group("value").strip().strip("\"'")
-    if not value or _REFERENCE_PATTERN.fullmatch(value):
+    if not value or _is_non_literal(value):
         return match.group(0)
     return f"{match.group('prefix')}[REDACTED]{match.group('suffix')}"
 
 
 def _replace_flag(match: re.Match[str]) -> str:
     value = match.group("value").strip().strip("\"'")
-    if _REFERENCE_PATTERN.fullmatch(value):
+    if _is_non_literal(value):
         return match.group(0)
     return f"{match.group('prefix')}[REDACTED]"
 

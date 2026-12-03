@@ -58,3 +58,25 @@ def test_redaction_preserves_code_editing_secret_keys_while_redacting_config_lin
     redacted = redact_secrets(config)
     for secret in ("my-real-secret-123", "hunter2", "abc999", "xyz"):
         assert secret not in redacted
+
+
+def test_redaction_preserves_multiline_shell_and_runtime_secret_generators() -> None:
+    script = "\n".join(
+        (
+            "MINIO_ROOT_PASSWORD=$(openssl rand -hex 32)",
+            "export MINIO_ROOT_PASSWORD",
+            "docker run -d --name minio -p 9000:9000 "
+            '-e MINIO_ROOT_PASSWORD="$MINIO_ROOT_PASSWORD" minio:latest',
+        )
+    )
+    assert redact_secrets(script) == script
+
+
+def test_redaction_redacts_inline_env_secret_without_truncating_command() -> None:
+    cmd = "docker run -d -p 9000:9000 -e MINIO_ROOT_PASSWORD=supersecret minio/minio server /data"
+    assert redact_secrets(cmd) == (
+        "docker run -d -p 9000:9000 -e MINIO_ROOT_PASSWORD=[REDACTED] minio/minio server /data"
+    )
+    assert redact_secrets("MINIO_ROOT_PASSWORD=$(echo hardcoded-secret)") == (
+        "MINIO_ROOT_PASSWORD=[REDACTED]"
+    )

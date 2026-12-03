@@ -205,7 +205,7 @@ def test_runbook_contains_only_successful_recorded_changes(tmp_path: Path) -> No
     assert runbook.index("exit 1") < runbook.index("./install.sh")
 
 
-def test_runbook_names_sensitive_stdin_without_storing_its_value(tmp_path: Path) -> None:
+def test_runbook_names_sensitive_input_without_storing_its_value(tmp_path: Path) -> None:
     history = RunHistory(tmp_path)
     history.append(
         "sources_acquired",
@@ -230,9 +230,7 @@ def test_runbook_names_sensitive_stdin_without_storing_its_value(tmp_path: Path)
             ],
         },
     )
-    history.append(
-        "decision", iteration=2, value={"action": "shell", "stdin_input": "INSTALL_ANSWER"}
-    )
+    history.append("decision", iteration=2, value={"action": "shell"})
     installed = history.append(
         "shell_result",
         iteration=2,
@@ -273,7 +271,8 @@ def test_runbook_names_sensitive_stdin_without_storing_its_value(tmp_path: Path)
 
     assert "HUMAN INPUT INSTALL_ANSWER: Confirm installation" in runbook
     assert "${SECRET_ANSWER:?Provide INSTALL_ANSWER}" in runbook
-    assert 'printf "%s\\n" "$SECRET_ANSWER" | ./install.sh' in runbook
+    assert "export SECRET_ANSWER" in runbook
+    assert "./install.sh" in runbook
     assert "HUMAN APPROVAL required for application" in runbook
     assert "Final acceptance check" in runbook
     assert "curl -fsS http://localhost:8080/" in runbook
@@ -297,14 +296,14 @@ def test_runbook_command_normalizes_absolute_working_directory(tmp_path: Path) -
         "command": ["./install.sh", str(workspace / "repo" / "config.yaml")],
         "working_directory": str(workspace / "repo"),
     }
-    command = _runbook_command(event, run_dir, stdin_name=None, inputs={})
+    command = _runbook_command(event, run_dir)
     assert command == '(cd "$WORKSPACE"/repo && ./install.sh "$WORKSPACE"/repo/config.yaml)'
 
     event_escaping = {
         "command": ["./install.sh"],
         "working_directory": "/etc",
     }
-    assert _runbook_command(event_escaping, run_dir, stdin_name=None, inputs={}) is None
+    assert _runbook_command(event_escaping, run_dir) is None
 
 
 def test_runbook_ignores_plan_edits_in_uncited_changes(tmp_path: Path) -> None:

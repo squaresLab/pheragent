@@ -382,8 +382,6 @@ def test_long_command_output_shows_omitted_part_and_keeps_full_log(tmp_path: Pat
         task,
         cwd=tmp_path,
         timeout=5,
-        stdin_value=None,
-        stdin_sensitive=False,
         log_path=tmp_path / "output.log",
         output_limit=100,
     )
@@ -422,8 +420,6 @@ def test_stream_command_does_not_hang_when_background_child_keeps_stdout_open(
         task,
         cwd=tmp_path,
         timeout=10,
-        stdin_value=None,
-        stdin_sensitive=False,
         log_path=tmp_path / "daemon.log",
     )
     # Clean up the background test process regardless of assertion outcome.
@@ -964,13 +960,16 @@ def test_read_only_recognizes_namespaced_kubectl_wait_rollout_and_compose_flags(
     assert not _read_only(["docker", "compose", "-f", "a.yml", "up", "-d"])
 
 
-def test_interaction_resolves_inputs_prompts_and_confirmations(
+def test_interaction_resolves_inputs_and_prompts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import os
     import sys
 
+    from pydantic import ValidationError
+
     from pheragent.deployment import interaction
-    from pheragent.deployment.task import DeploymentTask, InputRequest, TaskInput
+    from pheragent.deployment.task import Decision, DeploymentTask, InputRequest, TaskInput
 
     secret_file = tmp_path / "cert.pem"
     secret_file.write_text("CERT-BODY", encoding="utf-8")
@@ -992,9 +991,7 @@ def test_interaction_resolves_inputs_prompts_and_confirmations(
     assert state["inputs"]["DOMAIN"]["available"] is True
     assert state["inputs"]["DOMAIN"]["value"] == "example.org"
     assert "value" not in state["inputs"]["TOKEN"]
-    assert interaction.input_value(task, "DOMAIN", tmp_path) == ("example.org\n", False)
-    assert interaction.input_value(task, "TOKEN", tmp_path) == ("tok-123\n", True)
-    assert interaction.input_value(task, "CERT", tmp_path) == ("CERT-BODY\n", True)
+    assert state["inputs"]["CERT"]["available"] is True
 
     reqs = [
         InputRequest(name="DOMAIN", prompt="Domain"),
@@ -1006,7 +1003,6 @@ def test_interaction_resolves_inputs_prompts_and_confirmations(
     ask = _decision("ask", "Need deployment config", required_inputs=reqs)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     assert interaction.prompt_for_inputs(task, state, ask) == []
-    assert interaction.choose_option("Pick one", ["a", "b"]) is None
 
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt="": "eu-west-1")
@@ -1016,22 +1012,18 @@ def test_interaction_resolves_inputs_prompts_and_confirmations(
     assert task.inputs["REGION"].value == "eu-west-1"
     assert task.inputs["DB_PASS"].from_env == "DB_PASS"
     assert task.inputs["DB_PASS"].value is None
-    assert interaction.input_value(task, "DB_PASS", tmp_path) == ("s3cr3t-pass\n", True)
+    assert os.environ["DB_PASS"] == "s3cr3t-pass"
     monkeypatch.delenv("DB_PASS", raising=False)
 
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "2")
-    assert interaction.choose_option("Pick route", ["helm", "compose"]) == "compose"
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "n")
-    assert interaction.choose_option("Pick route", ["helm", "compose"]) is None
-
-    monkeypatch.setattr("builtins.input", lambda _prompt="": "y")
-    assert interaction.confirm_source("https://example.org/repo", ["README.md"], "needed") is True
-
-    def _eof(_prompt: str = "") -> str:
-        raise EOFError
-
-    monkeypatch.setattr("builtins.input", _eof)
-    assert interaction.confirm_source("https://example.org/repo", ["README.md"], "needed") is False
+    # Removed Decision fields must be rejected by StrictModel.
+    with pytest.raises(ValidationError):
+        Decision.model_validate(
+            {"action": "shell", "reason": "x", "command": ["ls"], "stdin_input": "A"}
+        )
+    with pytest.raises(ValidationError):
+        Decision.model_validate(
+            {"action": "finish", "reason": "x", "deployed": False, "human_action": "y"}
+        )
 
 
 def test_run_deployment_command_handles_success_failure_and_errors(
