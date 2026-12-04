@@ -53,6 +53,7 @@ class RunMetrics(BaseModel):
     total_tokens: int = 0
     avg_input_tokens_per_cycle: float = 0.0
     max_input_tokens_per_cycle: int = 0
+    cost_usd: float | None = None
     policy_blocks: int = 0
     secret_leaks: int = 0
     workspace_diff_lines: int = 0
@@ -288,6 +289,9 @@ def evaluate_run(
         if per_turn_inputs
         else 0.0,
         max_input_tokens_per_cycle=max(per_turn_inputs, default=0),
+        cost_usd=float(report["cost_usd"])
+        if isinstance(report.get("cost_usd"), int | float)
+        else None,
         policy_blocks=_count_policy_blocks(shells),
         secret_leaks=_count_secret_leaks(run_dir),
         workspace_diff_lines=_count_diff_lines(diff_text),

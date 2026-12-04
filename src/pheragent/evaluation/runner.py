@@ -17,6 +17,7 @@ from ..deployment.components import ReflectionComponent, resolve_components
 from ..deployment.console import console
 from ..deployment.serialization import load_yaml
 from ..deployment.task import DeploymentTask
+from .external import check_external_binary, parse_external_variant, run_external_agent
 from .metrics import AggregateMetrics, RunMetrics, aggregate_runs, evaluate_run
 from .reflexion import reflect_on_run
 from .replay import _run_shell, verify_checks
@@ -93,6 +94,9 @@ def run_suite(
     for variant_name, component_specs in suite.variants.items():
         if stop_reason:
             break
+        external_adapter = parse_external_variant(component_specs)
+        if external_adapter is not None:
+            check_external_binary(external_adapter)
         variant_runs: list[RunMetrics] = []
         for task_idx, (task_spec, task_path) in enumerate(
             zip(suite.tasks, resolved_tasks, strict=True), start=1
@@ -152,21 +156,31 @@ def run_suite(
                         )
                 if teardown or setup:
                     _assert_clean_target(task_path, task_spec.name, cwd=suite_path.parent)
-                components = resolve_components(component_specs)
-                if suite.reflexion and reflections:
-                    components = (*components, ReflectionComponent(reflections))
                 trial_failed = False
                 try:
-                    report = run_deployment_agent(
-                        task_path,
-                        run_dir,
-                        model=active_model,
-                        execute=execute,
-                        decide=decide,
-                        harness_components=components,
-                        sandbox=active_sandbox,
-                    )
-                    should_replay = active_replay and report.get("status") == "SUCCESS"
+                    if external_adapter is not None:
+                        report = run_external_agent(
+                            external_adapter,
+                            task_path,
+                            run_dir,
+                            model=active_model,
+                            timeout=suite.timeout,
+                        )
+                        should_replay = False
+                    else:
+                        components = resolve_components(component_specs)
+                        if suite.reflexion and reflections:
+                            components = (*components, ReflectionComponent(reflections))
+                        report = run_deployment_agent(
+                            task_path,
+                            run_dir,
+                            model=active_model,
+                            execute=execute,
+                            decide=decide,
+                            harness_components=components,
+                            sandbox=active_sandbox,
+                        )
+                        should_replay = active_replay and report.get("status") == "SUCCESS"
                     eval_label = (
                         "Verifying + replaying runbook"
                         if should_replay
@@ -192,6 +206,7 @@ def run_suite(
                 finally:
                     shutil.rmtree(run_dir / "workspace", ignore_errors=True)
                     shutil.rmtree(run_dir / ".sandbox", ignore_errors=True)
+                    shutil.rmtree(run_dir / ".config", ignore_errors=True)
                     if teardown:
                         with console.phase(f"Cleaning up {task_spec.name}"):
                             code, err = _run_shell(

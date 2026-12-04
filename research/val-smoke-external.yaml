@@ -1,0 +1,14 @@
+name: val-smoke-external
+model: gpt-5.6-terra
+trials: 1
+replay: true
+sandbox: true
+reflexion: false
+timeout: 1200
+tasks:
+  - name: openhim-compose
+    task: src/pheragent/evaluation/tasks/val/openhim-compose/task.yaml
+variants:
+  heragent: [recent_history:10, repeat_guard:3, budget, "insights:.pheragent/experience/insights.md"]
+  mini-swe-agent: ["external:mini-swe-agent"]
+  openhands: ["external:openhands"]

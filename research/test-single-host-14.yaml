@@ -1,0 +1,43 @@
+name: test-single-host-14
+model: gpt-5.6-terra
+trials: 3
+replay: true
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  # Tier 1: Lightweight Docker / Compose / Swarm
+  - name: vaultwarden-docker
+    task: src/pheragent/evaluation/tasks/test/vaultwarden-docker/task.yaml
+  - name: gitea-compose
+    task: src/pheragent/evaluation/tasks/test/gitea-compose/task.yaml
+  - name: nocodb-compose
+    task: src/pheragent/evaluation/tasks/test/nocodb-compose/task.yaml
+  - name: mifos-fineract-compose
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-compose/task.yaml
+  - name: voting-app-swarm
+    task: src/pheragent/evaluation/tasks/test/voting-app-swarm/task.yaml
+  # Tier 2: Heavy DPG Docker / Compose & Ansible
+  - name: dhis2-compose
+    task: src/pheragent/evaluation/tasks/test/dhis2-compose/task.yaml
+  - name: ckan-compose
+    task: src/pheragent/evaluation/tasks/test/ckan-compose/task.yaml
+  - name: xroad-docker
+    task: src/pheragent/evaluation/tasks/test/xroad-docker/task.yaml
+  - name: bahmni-compose
+    task: src/pheragent/evaluation/tasks/test/bahmni-compose/task.yaml
+  - name: prometheus-ansible
+    task: src/pheragent/evaluation/tasks/test/prometheus-ansible/task.yaml
+  # Tier 3: Kubernetes (kind-eval)
+  - name: dhis2-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm/task.yaml
+  - name: mifos-fineract-k8s
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-k8s/task.yaml
+  - name: online-boutique-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-helm/task.yaml
+  - name: online-boutique-k8s-kustomize
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-kustomize/task.yaml
+variants:
+  heragent: [recent_history:10, repeat_guard:3, budget, "insights:.pheragent/experience/insights.md"]
+  mini-swe-agent: ["external:mini-swe-agent"]
+  openhands: ["external:openhands"]
