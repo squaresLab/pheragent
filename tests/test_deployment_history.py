@@ -580,4 +580,25 @@ def test_synthesize_runbook_preserves_deterministic_envelope_and_logs_usage(
     assert history.usage()["total_tokens"] == 160
 
 
+def test_history_append_redacts_flag_and_dict_secrets_without_corrupting_json(
+    tmp_path: Path,
+) -> None:
+    history = RunHistory(tmp_path)
+    saved = history.append(
+        "shell_result",
+        iteration=1,
+        command=["cli", "--password=supersecret", "--token", "abc", "next"],
+        auth={"password": "dict-secret", "token": "${TOKEN_REF}"},
+    )
+
+    assert saved["command"] == ["cli", "--password=[REDACTED]", "--token", "abc", "next"]
+    assert saved["auth"] == {"password": "[REDACTED]", "token": "${TOKEN_REF}"}
+    reloaded = RunHistory(tmp_path).events()
+    assert len(reloaded) == 1
+    assert reloaded[0]["command"][1] == "--password=[REDACTED]"
+    assert reloaded[0]["auth"]["password"] == "[REDACTED]"
+    assert reloaded[0]["auth"]["token"] == "${TOKEN_REF}"
+
+
+
 

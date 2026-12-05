@@ -28,8 +28,8 @@ manifest=$(curl -fsSL --http1.1 --retry 5 \
   https://raw.githubusercontent.com/kubernetes/ingress-nginx/main/deploy/static/provider/kind/deploy.yaml \
   | sed 's/@sha256:[a-f0-9]*//g')
 for img in $(printf '%s\n' "$manifest" | awk '/image:/ {print $2}' | sort -u); do
-  docker image inspect "$img" >/dev/null 2>&1 || docker pull "$img" >/dev/null
-  kind load docker-image --name eval "$img" >/dev/null
+  docker image inspect "$img" >/dev/null 2>&1 || docker pull "$img" >/dev/null 2>&1 || true
+  kind load docker-image --name eval "$img" >/dev/null 2>&1 || true
 done
 printf '%s\n' "$manifest" | kubectl --context kind-eval apply -f - >/dev/null
 kubectl --context kind-eval -n ingress-nginx wait \

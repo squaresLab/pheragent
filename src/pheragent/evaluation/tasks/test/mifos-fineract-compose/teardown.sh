@@ -18,3 +18,8 @@ by_port=$(docker ps -aq --filter "publish=8443")
 if [ -n "$by_port" ]; then
   docker rm -f $by_port >/dev/null
 fi
+by_name=$(docker ps -aq --filter "name=fineract")
+if [ -n "$by_name" ]; then
+  docker rm -f $by_name >/dev/null
+fi
+docker rmi -f fineract:latest >/dev/null 2>&1 || true

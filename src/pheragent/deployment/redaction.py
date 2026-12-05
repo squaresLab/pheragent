@@ -47,6 +47,16 @@ _AWS_ACCESS_KEY_PATTERN = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 _URL_USERINFO_PATTERN = re.compile(r"(?P<scheme>https?://)[^/\s@]+@", re.IGNORECASE)
 
 
+_SENSITIVE_KEY_PATTERN = re.compile(rf"(?i){_SENSITIVE_NAME}")
+
+
+def redact_field_value(key: str, value: str) -> str:
+    """Redact a string field whose dict key names a secret, else redact secrets inside it."""
+    if _SENSITIVE_KEY_PATTERN.search(key) and value and not _REFERENCE_PATTERN.fullmatch(value):
+        return "[REDACTED]"
+    return redact_secrets(value)
+
+
 def redact_secrets(text: str) -> str:
     redacted = _PRIVATE_KEY_BLOCK_PATTERN.sub("[REDACTED PRIVATE KEY]", text)
     redacted = _JSON_SECRET_PATTERN.sub(_replace_json_value, redacted)

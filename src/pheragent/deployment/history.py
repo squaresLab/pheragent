@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from .redaction import redact_secrets
+from .redaction import redact_field_value, redact_secrets
 from .task import DeploymentTask
 from .telemetry import record_event
 
@@ -25,7 +25,14 @@ def _redact(value):
     if isinstance(value, list):
         return [_redact(item) for item in value]
     if isinstance(value, dict):
-        return {key: _redact(item) for key, item in value.items()}
+        return {
+            key: (
+                redact_field_value(str(key), item)
+                if isinstance(item, str)
+                else _redact(item)
+            )
+            for key, item in value.items()
+        }
     return value
 
 
@@ -102,8 +109,8 @@ class RunHistory:
     def append(self, event: str, **data) -> dict:
         self._sequence += 1
         record = {"sequence": self._sequence, "time": _now(), "event": event, **data}
-        encoded = redact_secrets(json.dumps(_redact(record), ensure_ascii=False, default=str))
-        safe_record = json.loads(encoded)
+        safe_record = _redact(json.loads(json.dumps(record, ensure_ascii=False, default=str)))
+        encoded = json.dumps(safe_record, ensure_ascii=False)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(encoded + "\n")
             handle.flush()
