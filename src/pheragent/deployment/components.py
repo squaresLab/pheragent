@@ -26,14 +26,10 @@ blocked steps unchecked while pursuing other actionable work. The plan is a chec
 summary of current state or recent output. Edit it only with a shell action, using its path from
 the plan context. Keep secrets and raw output out of plan.md."""
 
-_HISTORY_INSTRUCTIONS = """Recent history:
-The context supplies a sliding window of recent decisions with their results. Recent history is
-a window, not the complete run record."""
-
-_BUDGET_INSTRUCTIONS = """Budget finalization:
-The final request is reserved for finalization. With one request left, do not run another shell
-command: emit finish with deployed=true and verification_events if verified, or deployed=false
-with reason stating what is blocked and the required human step."""
+_BUDGET_INSTRUCTIONS = (
+    "With 1 request left, emit finish immediately instead of running another shell command."
+)
+DEFAULT_MAX_INSIGHTS = 8
 
 _REFLECTION_INSTRUCTIONS = """Past reflections from earlier failed attempts on this task:
 Review past_reflections before acting. Avoid repeating the failed approaches diagnosed there
@@ -131,7 +127,7 @@ class RecentHistoryComponent(HarnessComponent):
         self.name = f"recent_history:{limit}"
 
     def instructions(self) -> str:
-        return _HISTORY_INSTRUCTIONS if self.limit > 0 else ""
+        return ""
 
     def before_turn(self, ctx: TurnContext, payload: dict) -> None:
         if self.limit > 0:
@@ -203,8 +199,9 @@ class ReflectionComponent(HarnessComponent):
 class InsightsComponent(HarnessComponent):
     """Injects distilled DevOps insights from an insights.md file into instructions."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, max_rules: int = DEFAULT_MAX_INSIGHTS) -> None:
         self.path = path
+        self.max_rules = max_rules
         self.name = f"insights:{path}"
 
     def instructions(self) -> str:
@@ -214,10 +211,10 @@ class InsightsComponent(HarnessComponent):
             re.sub(r"^\s*-\s*(?:\[\d+\]\s*)?", "- ", line).strip()
             for line in self.path.read_text(encoding="utf-8").splitlines()
             if line.lstrip().startswith("- ")
-        ]
+        ][: self.max_rules]
         if not rules:
             return ""
-        return "Learned DevOps insights (apply when relevant):\n" + "\n".join(rules)
+        return "Learned DevOps insights:\n" + "\n".join(rules)
 
 
 def default_components() -> tuple[HarnessComponent, ...]:
@@ -285,8 +282,8 @@ def _plan_text(path: Path) -> str:
 def _repeat_key(decision: Decision, result: dict) -> str:
     execution = result.get("execution", {})
     value = [
-        decision.command,
-        decision.working_directory,
+        result.get("command") or decision.command,
+        result.get("working_directory", decision.working_directory),
         result.get("status"),
         execution.get("exit_code"),
         execution.get("stdout"),

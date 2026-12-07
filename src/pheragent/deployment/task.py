@@ -87,19 +87,63 @@ class DeploymentTask(StrictModel):
         return self
 
 
+MAX_COMMANDS_PER_TURN = 6
+_MAX_WORKING_DIR_LENGTH = 200
+_FORBIDDEN_WORKING_DIR_CHARS = set("{}[]\"'\n\r\t")
+
+
 class Decision(StrictModel):
     action: Literal["shell", "ask", "finish"]
     reason: str = Field(min_length=1)
-    command: list[str] = Field(default_factory=list)
     working_directory: str | None = None
+    commands: list[list[str]] = Field(default_factory=list)
     deployed: bool | None = None
     verification_events: list[int] = Field(default_factory=list)
     required_inputs: list[InputRequest] = Field(default_factory=list)
 
+    @property
+    def command(self) -> list[str]:
+        """First command in commands for single-command callers."""
+        return self.commands[0] if self.commands else []
+
+    def shell_commands(self) -> list[list[str]]:
+        """Return the normalized argv list(s) to run for a shell decision."""
+        return list(self.commands)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_legacy_command(cls, data):
+        if isinstance(data, dict) and "command" in data:
+            copied = dict(data)
+            legacy = copied.pop("command")
+            if legacy:
+                if copied.get("commands"):
+                    raise ValueError("specify either command or commands, not both")
+                copied["commands"] = [legacy]
+            return copied
+        return data
+
     @model_validator(mode="after")
     def validate_action(self) -> Decision:
-        if self.action == "shell" and not self.command:
-            raise ValueError("shell action requires command")
+        if self.working_directory is not None:
+            wd = self.working_directory
+            if (
+                len(wd) > _MAX_WORKING_DIR_LENGTH
+                or any(ch in _FORBIDDEN_WORKING_DIR_CHARS for ch in wd)
+                or not wd.isascii()
+            ):
+                raise ValueError(
+                    "working_directory must be a short relative ASCII path inside the workspace"
+                )
+        if self.action == "shell":
+            if not self.commands:
+                raise ValueError("shell action requires commands")
+            if len(self.commands) > MAX_COMMANDS_PER_TURN:
+                raise ValueError(
+                    f"shell action accepts at most {MAX_COMMANDS_PER_TURN} commands per turn"
+                )
+            if any(not item for item in self.commands):
+                raise ValueError("each command in commands must be nonempty")
         if self.action == "ask":
             if not self.required_inputs:
                 raise ValueError("ask action requires required_inputs")

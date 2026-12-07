@@ -54,6 +54,47 @@ def _preview_output(output: str, reference: str) -> str:
     )
 
 
+def _turn_results(turn: dict) -> list[dict]:
+    return turn["results"] if "results" in turn else [turn["result"]]
+
+
+def _format_turn_feedback(turn: dict, *, compact: bool = False) -> str:
+    """Format one turn's recorded result(s) as readable plain text for the model."""
+    blocks: list[str] = []
+    for result in _turn_results(turn):
+        seq = result.get("event_sequence")
+        status = result.get("status", "unknown")
+        execution = result.get("execution") or {}
+        command = result.get("command") or []
+        header = [f"[event {seq}]" if seq is not None else "[result]", f"status={status}"]
+        if execution.get("exit_code") is not None:
+            header.append(f"exit={execution['exit_code']}")
+        if execution.get("timed_out"):
+            header.append("timed_out=true")
+        if result.get("working_directory") not in (None, "."):
+            header.append(f"cwd={result['working_directory']}")
+        if command:
+            header.append(f"cmd={shlex.join(command)}")
+        lines = [" ".join(header)]
+        if execution:
+            if compact:
+                ref = execution.get("output_log") or f"events.jsonl event {seq}"
+                lines.append(f"[output omitted for retry; read {ref}]")
+            else:
+                stdout = execution.get("stdout", "")
+                stderr = execution.get("stderr", "")
+                if stdout:
+                    lines.append(stdout.rstrip("\n"))
+                if stderr:
+                    lines.append(f"stderr: {stderr.rstrip()}")
+        if result.get("reason"):
+            lines.append(f"reason: {result['reason']}")
+        if result.get("repeat_limit"):
+            lines.append(f"repeat_limit: {result['repeat_limit']}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def _comment(text: str) -> list[str]:
     return [f"# {line}" for line in redact_secrets(text).splitlines()]
 
@@ -123,6 +164,74 @@ class RunHistory:
 
     def recent_decisions(self, limit: int = 10) -> list[dict]:
         """Pair recent decisions with their recorded results."""
+        recent = list(self._collect_turns().values())[-limit:] if limit > 0 else []
+        seen: dict[tuple, int] = {}
+        for turn in recent[:-1]:
+            for result in _turn_results(turn):
+                execution = result.get("execution")
+                if not execution:
+                    continue
+                output = execution.get("stdout", "")
+                command = result.get("command") or turn["decision"].get("command") or []
+                key = (
+                    tuple(command),
+                    result.get("working_directory", turn["decision"].get("working_directory")),
+                    result.get("status"),
+                    execution.get("exit_code"),
+                    output,
+                    execution.get("stderr", ""),
+                )
+                if output and key in seen:
+                    execution["stdout"] = f"[same output as result event {seen[key]}]"
+                else:
+                    seen[key] = result["event_sequence"]
+                    reference = execution.get("output_log") or (
+                        f"events.jsonl event {result['event_sequence']}"
+                    )
+                    execution["stdout"] = _preview_output(output, reference)
+        return recent
+
+    def conversation_messages(
+        self,
+        task_context: dict,
+        *,
+        limit: int | None = None,
+        max_cycles: int | None = None,
+        tail_notes: dict | None = None,
+        compact_outputs: bool = False,
+    ) -> list[dict[str, str]]:
+        """Render run history as append-only user/assistant messages for KV prompt caching.
+
+        Every prior turn stays byte-for-byte identical across iterations so provider
+        prefix caches hit on the entire conversation history.
+        """
+        all_turns = list(self._collect_turns().values())
+        if limit is None:
+            turns = all_turns
+        elif limit > 0:
+            turns = all_turns[-limit:]
+        else:
+            turns = []
+        task_blob = json.dumps(task_context, ensure_ascii=False)
+        messages: list[dict[str, str]] = [
+            {"role": "user", "content": f"Task context:\n{task_blob}"}
+        ]
+        for turn in turns:
+            messages.append(
+                {"role": "assistant", "content": json.dumps(turn["decision"], ensure_ascii=False)}
+            )
+            feedback = _format_turn_feedback(turn, compact=compact_outputs)
+            if max_cycles is not None and isinstance(turn.get("iteration"), int):
+                remaining = max(0, max_cycles - turn["iteration"])
+                feedback += f"\n\nRemaining requests: {remaining}/{max_cycles}"
+            messages.append({"role": "user", "content": feedback})
+        if tail_notes:
+            messages[-1]["content"] += (
+                f"\n\nCurrent turn context:\n{json.dumps(tail_notes, ensure_ascii=False)}"
+            )
+        return messages
+
+    def _collect_turns(self) -> dict[int, dict]:
         turns: dict[int, dict] = {}
         for event in self._events():
             iteration = event.get("iteration")
@@ -142,35 +251,15 @@ class RunHistory:
                 in {"shell_result", "input_result", "record_result", "finish_result"}
                 and iteration in turns
             ):
-                turns[iteration]["result"] = {
-                    "event_sequence": event["sequence"],
-                    **event["result"],
-                }
-        recent = list(turns.values())[-limit:]
-        seen: dict[tuple, int] = {}
-        for turn in recent[:-1]:
-            result = turn["result"]
-            execution = result.get("execution")
-            if not execution:
-                continue
-            output = execution.get("stdout", "")
-            key = (
-                tuple(turn["decision"].get("command") or []),
-                turn["decision"].get("working_directory"),
-                result.get("status"),
-                execution.get("exit_code"),
-                output,
-                execution.get("stderr", ""),
-            )
-            if output and key in seen:
-                execution["stdout"] = f"[same output as result event {seen[key]}]"
-            else:
-                seen[key] = result["event_sequence"]
-                reference = execution.get("output_log") or (
-                    f"events.jsonl event {result['event_sequence']}"
-                )
-                execution["stdout"] = _preview_output(output, reference)
-        return recent
+                entry = {"event_sequence": event["sequence"], **event["result"]}
+                turn = turns[iteration]
+                if "results" in turn:
+                    turn["results"].append(entry)
+                elif turn["result"] == {"status": "not_recorded"}:
+                    turn["result"] = entry
+                else:
+                    turn["results"] = [turn.pop("result"), entry]
+        return turns
 
     def usage(self) -> dict[str, int]:
         total: dict[str, int] = {}

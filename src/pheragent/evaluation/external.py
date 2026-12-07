@@ -156,6 +156,7 @@ def run_external_agent(
         "usage": {
             "requests": int(usage.get("requests") or 0),
             "input_tokens": int(usage.get("input_tokens") or 0),
+            "cached_tokens": int(usage.get("cached_tokens") or 0),
             "output_tokens": int(usage.get("output_tokens") or 0),
             "reasoning_tokens": int(usage.get("reasoning_tokens") or 0),
             "total_tokens": int(usage.get("total_tokens") or 0),
@@ -373,6 +374,7 @@ def _parse_mini_swe_agent_result(
     totals = {
         "requests": 0,
         "input_tokens": 0,
+        "cached_tokens": 0,
         "output_tokens": 0,
         "reasoning_tokens": 0,
         "total_tokens": 0,
@@ -386,7 +388,13 @@ def _parse_mini_swe_agent_result(
         raw_usage = _extract_usage_dict(extra.get("response"))
         if role == "assistant" or raw_usage["total_tokens"] > 0:
             turn_idx += 1
-            for key in ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
+            for key in (
+                "input_tokens",
+                "cached_tokens",
+                "output_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+            ):
                 totals[key] += raw_usage[key]
             totals["requests"] += 1
             actions = extra.get("actions") if isinstance(extra.get("actions"), list) else []
@@ -508,6 +516,7 @@ def _parse_openhands_result(
     acc_usage = {
         "requests": 0,
         "input_tokens": 0,
+        "cached_tokens": 0,
         "output_tokens": 0,
         "reasoning_tokens": 0,
         "total_tokens": 0,
@@ -554,7 +563,13 @@ def _parse_openhands_result(
         step_u = _extract_usage_dict(event)
         if step_u["total_tokens"] > 0:
             turn_idx += 1
-            for k in ("input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
+            for k in (
+                "input_tokens",
+                "cached_tokens",
+                "output_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+            ):
                 step_usage_sum[k] += step_u[k]
             step_usage_sum["requests"] += 1
             turns.append({"iteration": turn_idx, "command": [], "usage": step_u})
@@ -663,6 +678,7 @@ def _parse_openhands_base_state(state_path: Path) -> tuple[dict[str, int], float
     totals = {
         "requests": 0,
         "input_tokens": 0,
+        "cached_tokens": 0,
         "output_tokens": 0,
         "reasoning_tokens": 0,
         "total_tokens": 0,
@@ -685,6 +701,7 @@ def _parse_openhands_base_state(state_path: Path) -> tuple[dict[str, int], float
             inp = int(acc.get("prompt_tokens") or 0)
             out = int(acc.get("completion_tokens") or 0)
             totals["input_tokens"] += inp
+            totals["cached_tokens"] += int(acc.get("cache_read_tokens") or 0)
             totals["output_tokens"] += out
             totals["reasoning_tokens"] += int(acc.get("reasoning_tokens") or 0)
             totals["total_tokens"] += inp + out
@@ -741,7 +758,13 @@ def _parse_openhands_event_files(conv_dir: Path) -> list[dict[str, Any]]:
 
 
 def _extract_usage_dict(obj: Any) -> dict[str, int]:
-    empty = {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0}
+    empty = {
+        "input_tokens": 0,
+        "cached_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "total_tokens": 0,
+    }
     if not isinstance(obj, dict):
         return empty
     usage = obj.get("usage") or obj.get("token_usage")
@@ -749,6 +772,13 @@ def _extract_usage_dict(obj: Any) -> dict[str, int]:
         return empty
     inp = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     out = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    in_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    cached = int(
+        usage.get("cached_tokens")
+        or usage.get("cache_read_tokens")
+        or (in_details.get("cached_tokens") if isinstance(in_details, dict) else 0)
+        or 0
+    )
     details = usage.get("completion_tokens_details") or usage.get("output_tokens_details") or {}
     reasoning = int(
         usage.get("reasoning_tokens")
@@ -758,6 +788,7 @@ def _extract_usage_dict(obj: Any) -> dict[str, int]:
     total = int(usage.get("total_tokens") or (inp + out))
     return {
         "input_tokens": inp,
+        "cached_tokens": cached,
         "output_tokens": out,
         "reasoning_tokens": reasoning,
         "total_tokens": total,

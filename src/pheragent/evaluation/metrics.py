@@ -48,6 +48,8 @@ class RunMetrics(BaseModel):
     shell_duration_seconds: float = 0.0
     requests: int = 0
     input_tokens: int = 0
+    cached_tokens: int = 0
+    uncached_input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
     total_tokens: int = 0
@@ -282,6 +284,8 @@ def evaluate_run(
         shell_duration_seconds=shell_seconds,
         requests=usage["requests"],
         input_tokens=usage["input_tokens"],
+        cached_tokens=usage["cached_tokens"],
+        uncached_input_tokens=max(0, usage["input_tokens"] - usage["cached_tokens"]),
         output_tokens=usage["output_tokens"],
         reasoning_tokens=usage["reasoning_tokens"],
         total_tokens=usage["total_tokens"],
@@ -404,7 +408,14 @@ def _count_diff_lines(diff_text: str) -> int:
 
 
 def _total_usage(report: dict, decisions: list[dict]) -> dict[str, int]:
-    keys = ("requests", "input_tokens", "output_tokens", "reasoning_tokens", "total_tokens")
+    keys = (
+        "requests",
+        "input_tokens",
+        "cached_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+    )
     raw = report.get("usage")
     if isinstance(raw, dict) and raw:
         return {key: int(raw.get(key) or 0) for key in keys}

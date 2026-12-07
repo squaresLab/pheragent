@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from pydantic import BaseModel
@@ -13,6 +14,28 @@ from pydantic import BaseModel
 from .telemetry import set_output, span
 
 DEFAULT_MODEL = "gpt-5.6-terra"
+_RETRY_BACKOFF_SECONDS = 2.0
+_NON_RETRYABLE_MARKERS = (
+    "credit_balance_exhausted",
+    "insufficient_quota",
+    "invalid_api_key",
+    "authentication",
+)
+_SAFETY_MARKERS = (
+    "contentpolicyviolation",
+    "content_policy_violation",
+    "usage policy",
+    "flagged by our safety system",
+)
+_TRANSIENT_MARKERS = (
+    "ratelimit",
+    "rate_limit",
+    "apiconnectionerror",
+    "serviceunavailable",
+    "timeout",
+    "timed out",
+    "temporarily unavailable",
+)
 
 
 def _litellm():
@@ -71,27 +94,32 @@ class LLMClient:
         *,
         base_url: str | None = None,
         timeout: float = 120.0,
-        max_output_tokens: int | None = 3500,
+        max_output_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        retry_delay: float = _RETRY_BACKOFF_SECONDS,
     ) -> None:
         self.model = model
         self.base_url = base_url
         self.timeout = timeout
         self.max_output_tokens = max_output_tokens
         self.reasoning_effort = reasoning_effort
+        self.retry_delay = retry_delay
 
     def complete[T: BaseModel](
         self,
         response_model: type[T],
         *,
         instructions: str,
-        payload: dict[str, Any],
+        payload: dict[str, Any] | None = None,
+        messages: Sequence[dict[str, str]] | None = None,
         max_output_tokens: int | None = None,
         max_attempts: int = 2,
         on_attempt: Callable[[dict], None] | None = None,
     ) -> tuple[T, dict[str, int]]:
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
+        if (payload is None) == (messages is None):
+            raise ValueError("pass exactly one of payload or messages")
         api_base = self.base_url or (
             os.getenv("OPENAI_BASE_URL") if "/" not in self.model else None
         )
@@ -101,13 +129,27 @@ class LLMClient:
         content = ""
         usage: dict[str, int] = {}
         attempts = 0
+        schema_hint = json.dumps(
+            _compact_schema(response_model.model_json_schema()),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        system_prompt = (
+            f"{instructions.rstrip()}\n\n"
+            f"Return one JSON object matching this JSON Schema:\n{schema_hint}"
+        )
+        request_messages = (
+            [{"role": "system", "content": system_prompt}, *messages]
+            if messages is not None
+            else [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ]
+        )
         request: dict[str, Any] = {
             "model": resolved_model,
-            "messages": [
-                {"role": "system", "content": instructions},
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-            "response_format": response_model,
+            "messages": request_messages,
+            "response_format": {"type": "json_object"},
             "timeout": self.timeout,
             "drop_params": True,
         }
@@ -118,10 +160,16 @@ class LLMClient:
         if self.reasoning_effort:
             request["reasoning_effort"] = self.reasoning_effort
 
+        span_input = (
+            {"instructions": instructions, "messages": list(messages)}
+            if messages is not None
+            else {"instructions": instructions, "payload": payload}
+        )
+        saw_content_policy = False
         with span(
             f"llm.{name}",
             span_type="LLM",
-            input={"instructions": instructions, "payload": payload},
+            input=span_input,
             **{"gen_ai.request.model": self.model},
         ) as active_span:
             try:
@@ -136,6 +184,8 @@ class LLMClient:
                             usage[key] = usage.get(key, 0) + amount
                         value = response_model.model_validate_json(_strip_json_fences(content))
                     except Exception as exc:
+                        if _is_safety_filter_error(exc):
+                            saw_content_policy = True
                         if on_attempt:
                             on_attempt(
                                 {
@@ -146,8 +196,11 @@ class LLMClient:
                                     "error": str(exc),
                                 }
                             )
-                        if not isinstance(exc, ValueError) or attempts == max_attempts:
+                        retryable = isinstance(exc, ValueError) or _is_retryable_provider_error(exc)
+                        if not retryable or attempts == max_attempts:
                             raise
+                        if not isinstance(exc, ValueError) and self.retry_delay > 0:
+                            time.sleep(self.retry_delay)
                     else:
                         if on_attempt:
                             on_attempt(
@@ -160,7 +213,13 @@ class LLMClient:
                             )
                         break
             except Exception as exc:
-                status = "invalid_response" if isinstance(exc, ValueError) else "failed"
+                status = (
+                    "content_policy"
+                    if saw_content_policy or _is_safety_filter_error(exc)
+                    else "invalid_response"
+                    if isinstance(exc, ValueError)
+                    else "failed"
+                )
                 usage["requests"] = max(attempts, 1, int(usage.get("requests", 0)))
                 message = f"{name.replace('_', ' ')} request failed: {exc}"
                 set_output(active_span, {"status": status, "error": message}, usage)
@@ -190,23 +249,45 @@ def _strip_json_fences(text: str) -> str:
     return stripped.strip()
 
 
+def _nested_int(obj: Any, *keys: str) -> int | None:
+    cur = obj
+    for key in keys:
+        if cur is None:
+            return None
+        cur = cur.get(key) if isinstance(cur, dict) else getattr(cur, key, None)
+    return cur if isinstance(cur, int) and not isinstance(cur, bool) else None
+
+
 def _extract_usage(raw: Any) -> dict[str, int]:
     if raw is None:
         return {}
-    getter = raw.get if isinstance(raw, dict) else lambda k: getattr(raw, k, None)
-    inp = getter("prompt_tokens") if getter("prompt_tokens") is not None else getter("input_tokens")
-    out = (
-        getter("completion_tokens")
-        if getter("completion_tokens") is not None
-        else getter("output_tokens")
-    )
-    tot = getter("total_tokens")
+    inp = _nested_int(raw, "prompt_tokens")
+    if inp is None:
+        inp = _nested_int(raw, "input_tokens")
+    out = _nested_int(raw, "completion_tokens")
+    if out is None:
+        out = _nested_int(raw, "output_tokens")
+    tot = _nested_int(raw, "total_tokens")
+    cached = _nested_int(raw, "prompt_tokens_details", "cached_tokens")
+    if cached is None:
+        cached = _nested_int(raw, "input_tokens_details", "cached_tokens")
+    if cached is None:
+        cached = _nested_int(raw, "cached_tokens")
+    reasoning = _nested_int(raw, "completion_tokens_details", "reasoning_tokens")
+    if reasoning is None:
+        reasoning = _nested_int(raw, "output_tokens_details", "reasoning_tokens")
+    if reasoning is None:
+        reasoning = _nested_int(raw, "reasoning_tokens")
     result: dict[str, int] = {}
-    if isinstance(inp, int):
+    if inp is not None:
         result["input_tokens"] = inp
-    if isinstance(out, int):
+    if out is not None:
         result["output_tokens"] = out
-    if isinstance(tot, int):
+    if cached is not None:
+        result["cached_tokens"] = cached
+    if reasoning is not None:
+        result["reasoning_tokens"] = reasoning
+    if tot is not None:
         result["total_tokens"] = tot
     return result
 
@@ -214,6 +295,31 @@ def _extract_usage(raw: Any) -> dict[str, int]:
 def _minimum(*values: int | None) -> int | None:
     present = [value for value in values if value is not None]
     return min(present) if present else None
+
+
+def _is_safety_filter_error(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".casefold()
+    return any(marker in text for marker in _SAFETY_MARKERS)
+
+
+def _is_retryable_provider_error(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".casefold()
+    if any(marker in text for marker in _NON_RETRYABLE_MARKERS):
+        return False
+    return _is_safety_filter_error(exc) or any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def _compact_schema(node: Any) -> Any:
+    """Strip verbose Pydantic schema metadata so the prompt schema hint stays small."""
+    if isinstance(node, dict):
+        return {
+            key: _compact_schema(val)
+            for key, val in node.items()
+            if key not in {"title", "default", "additionalProperties"}
+        }
+    if isinstance(node, list):
+        return [_compact_schema(item) for item in node]
+    return node
 
 
 def _schema_name(response_model: type[BaseModel]) -> str:

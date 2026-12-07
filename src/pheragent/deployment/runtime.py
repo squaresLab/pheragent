@@ -23,6 +23,9 @@ from .sources import SourceWorkspace
 from .task import Decision, DeploymentTask
 
 _POST_EXIT_DRAIN_SECONDS = 0.5
+COMMAND_TIMEOUT_SECONDS = 360
+DEFAULT_OUTPUT_LIMIT = 3_000
+_OUTPUT_HEAD_DENOMINATOR = 5  # Keep 20% head / 80% tail so stack traces at the end survive.
 
 _READ_COMMANDS = {
     "cat",
@@ -146,7 +149,7 @@ def _stream_command(
     timeout: int,
     log_path: Path,
     sandbox: Sandbox | None = None,
-    output_limit: int = 8_000,
+    output_limit: int = DEFAULT_OUTPUT_LIMIT,
 ) -> dict:
     env = os.environ.copy()
     if task.environment.kubeconfig:
@@ -182,6 +185,8 @@ def _stream_command(
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     head = tail = pending = ""
+    head_limit = output_limit // _OUTPUT_HEAD_DENOMINATOR
+    tail_limit = output_limit - head_limit
     output_characters = output_lines = 0
     finished = timed_out = False
     exited_at: float | None = None
@@ -204,7 +209,8 @@ def _stream_command(
             log.flush()
             output_characters += len(line)
             output_lines += 1
-            head = (head + line)[: output_limit // 2]
+            if len(head) < head_limit:
+                head = (head + line)[:head_limit]
             tail = (tail + line)[-output_limit:]
 
         while not finished:
@@ -250,11 +256,11 @@ def _stream_command(
         output_sha256 = hashlib.file_digest(output_log, "sha256").hexdigest()
     truncated = output_characters > output_limit
     if truncated:
-        end = output_characters - output_limit // 2
+        end = output_characters - tail_limit
         tail = (
             head
             + f"\n[output characters {len(head) + 1}-{end} omitted; full output: {log_path}]\n"
-            + tail[-output_limit // 2 :]
+            + (tail[-tail_limit:] if tail_limit > 0 else "")
         )
     return {
         "exit_code": None if timed_out else process.returncode,
@@ -471,6 +477,7 @@ def execute_command(
     enabled: bool,
     timeout: int,
     log_path: Path,
+    command: list[str] | None = None,
     sandbox: Sandbox | None = None,
     on_event: Callable[[str, dict], None] | None = None,
 ) -> dict:
@@ -478,17 +485,18 @@ def execute_command(
         if on_event:
             on_event(event, data)
 
-    policy = classify_command(decision.command, task)
-    record("policy_decision", command=decision.command, policy=policy)
+    active_command = decision.command if command is None else command
+    policy = classify_command(active_command, task)
+    record("policy_decision", command=active_command, policy=policy)
     if policy.startswith("denied"):
         return {"status": "policy_denied", "reason": policy}
-    if not enabled and not _read_only(decision.command):
+    if not enabled and not _read_only(active_command):
         return {"status": "dry_run", "reason": "pass --execute", "policy": policy}
     if policy.startswith("high_risk_approval"):
-        record("approval_requested", command=decision.command, policy=policy)
+        record("approval_requested", command=active_command, policy=policy)
         if os.getenv("PHERAGENT_AUTO_APPROVE", "").lower() in {"1", "true", "yes"}:
             approved = True
-            record("approval_answered", approved=True, command=decision.command, auto=True)
+            record("approval_answered", approved=True, command=active_command, auto=True)
         else:
             if not sys.stdin.isatty():
                 record("approval_unavailable", reason="interactive terminal required")
@@ -496,7 +504,7 @@ def execute_command(
             target = task.environment.context or task.environment.type
             print(
                 f"Approve HIGH-RISK action on {target}?\n"
-                f"Command: {shlex.join(target_command(decision.command, task))}\n"
+                f"Command: {shlex.join(target_command(active_command, task))}\n"
                 f"Reason: {decision.reason}\nPolicy: {policy}\n[type approve/N] ",
                 end="",
                 flush=True,
@@ -505,10 +513,10 @@ def execute_command(
                 approved = input().strip().casefold() == "approve"
             except EOFError, KeyboardInterrupt:
                 approved = False
-            record("approval_answered", approved=approved, command=decision.command)
+            record("approval_answered", approved=approved, command=active_command)
         if not approved:
             return {"status": "declined", "reason": "human declined action"}
-    if task.environment.type == "kubernetes" and decision.command[0] not in {"kubectl", "helm"}:
+    if task.environment.type == "kubernetes" and active_command[0] not in {"kubectl", "helm"}:
         current = _run(["kubectl", "config", "current-context"], task)
         if current["exit_code"] != 0 or current["stdout"].strip() != task.environment.context:
             return {
@@ -517,23 +525,29 @@ def execute_command(
             }
     try:
         cwd = sources.working_directory(decision.working_directory, workspace)
-        command = target_command(decision.command, task)
+        resolved_command = target_command(active_command, task)
     except ValueError as exc:
         return {"status": "needs_revision", "reason": str(exc)}
-    record("command_started", command=command, working_directory=str(cwd), output_log=str(log_path))
+    effective_timeout = max(1, min(COMMAND_TIMEOUT_SECONDS, timeout))
+    record(
+        "command_started",
+        command=resolved_command,
+        working_directory=str(cwd),
+        output_log=str(log_path),
+    )
     execution = _stream_command(
-        command,
+        resolved_command,
         task,
         cwd=cwd,
-        timeout=timeout,
+        timeout=effective_timeout,
         log_path=log_path,
         sandbox=sandbox,
     )
     return {
         "status": "succeeded" if execution["exit_code"] == 0 else "command_failed",
         "policy": policy,
-        "state_changing": not _read_only(decision.command),
-        "command": command,
+        "state_changing": not _read_only(active_command),
+        "command": resolved_command,
         "working_directory": str(cwd.relative_to(workspace.resolve())),
         "execution": execution,
     }

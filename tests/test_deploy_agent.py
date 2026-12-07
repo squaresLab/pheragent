@@ -74,7 +74,7 @@ def test_llm_client_retries_a_malformed_parsed_response(monkeypatch) -> None:
     def fake_completion(**request):
         nonlocal attempts
         attempts += 1
-        assert request["response_format"] is Decision
+        assert request["response_format"] == {"type": "json_object"}
         assert request["drop_params"] is True
         if attempts == 1:
             return SimpleNamespace(
@@ -830,8 +830,7 @@ def test_prompt_blocks_are_self_contained_without_cross_references() -> None:
 
     full = build_instructions(_BASE_INSTRUCTIONS, default_components())
     assert "plan.md" in full
-    assert "Recent history" in full
-    assert "Budget finalization" in full
+    assert "With 1 request left" in full
 
 
 def test_agent_runs_cleanly_with_ablated_components(tmp_path: Path) -> None:
@@ -875,7 +874,7 @@ def test_agent_runs_cleanly_with_ablated_components(tmp_path: Path) -> None:
     req = next(event for event in events if event["event"] == "model_request")
     assert "plan.md" not in req["instructions"]
     assert "Recent history" not in req["instructions"]
-    assert "Budget finalization" in req["instructions"]
+    assert "With 1 request left" in req["instructions"]
 
 
 def test_deployed_finish_requires_nonempty_verification_events(tmp_path: Path) -> None:
@@ -1065,3 +1064,391 @@ def test_run_deployment_command_handles_success_failure_and_errors(
     monkeypatch.setattr(deploy_cli, "run_deployment_agent", _boom)
     assert deploy_cli.run_deployment_command(args) == 2
     assert "deployment error: OPENAI_API_KEY is required" in capsys.readouterr().err
+
+
+def test_runtime_uses_single_command_timeout_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pheragent.deployment import runtime as runtime_module
+    from pheragent.deployment.runtime import COMMAND_TIMEOUT_SECONDS
+
+    seen_timeouts: list[int] = []
+
+    def _fake_stream(cmd, task, *, cwd, timeout, log_path, sandbox=None, output_limit=8000):
+        seen_timeouts.append(timeout)
+        return {"exit_code": 0, "stdout": "", "stderr": "", "duration_seconds": 0.0}
+
+    monkeypatch.setattr(runtime_module, "_stream_command", _fake_stream)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task_file = tmp_path / "task.yaml"
+    _task(task_file, repo)
+    task = DeploymentTask.model_validate(yaml.safe_load(task_file.read_text()))
+    sources = SimpleNamespace(working_directory=lambda _wd, _ws: repo)
+    decision = Decision(action="shell", reason="check", working_directory="repo", command=["ls"])
+
+    execute_command(
+        decision, task, sources, tmp_path, enabled=True, timeout=1800, log_path=tmp_path / "a.log"
+    )
+    execute_command(
+        decision, task, sources, tmp_path, enabled=True, timeout=25, log_path=tmp_path / "b.log"
+    )
+    assert seen_timeouts == [COMMAND_TIMEOUT_SECONDS, 25]
+
+
+def test_decision_commands_and_working_directory_validation() -> None:
+    from pydantic import ValidationError
+
+    batch = Decision.model_validate(
+        {
+            "action": "shell",
+            "reason": "inspect",
+            "working_directory": "repo/deploy",
+            "commands": [["ls"], ["pwd"]],
+        }
+    )
+    assert batch.shell_commands() == [["ls"], ["pwd"]]
+
+    with pytest.raises(ValidationError):
+        Decision.model_validate(
+            {
+                "action": "shell",
+                "reason": "both",
+                "command": ["ls"],
+                "commands": [["pwd"]],
+            }
+        )
+    with pytest.raises(ValidationError):
+        Decision.model_validate(
+            {"action": "shell", "reason": "too many", "commands": [["ls"]] * 7}
+        )
+    with pytest.raises(ValidationError):
+        Decision.model_validate(
+            {"action": "shell", "reason": "empty inner", "commands": [["ls"], []]}
+        )
+    for bad_wd in ("repo}]} bad", "repo\nnext", "repo/ისევ", "a" * 201):
+        with pytest.raises(ValidationError):
+            Decision.model_validate(
+                {
+                    "action": "shell",
+                    "reason": "bad wd",
+                    "working_directory": bad_wd,
+                    "commands": [["ls"]],
+                }
+            )
+
+
+def test_llm_client_json_object_multiturn_and_unmasked_safety_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pheragent.deployment import llm as llm_module
+
+    class _FakeMsg:
+        def __init__(self, content: str) -> None:
+            self.content = content
+
+    class _FakeChoice:
+        def __init__(self, content: str) -> None:
+            self.message = _FakeMsg(content)
+
+    class _FakeResp:
+        def __init__(self, content: str) -> None:
+            self.choices = [_FakeChoice(content)]
+            self.usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    seen_requests: list[dict] = []
+    calls = {"count": 0}
+
+    class _FakeLitellm:
+        @staticmethod
+        def completion(**kwargs):
+            seen_requests.append(kwargs)
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError(
+                    "OpenAIException - Your request was flagged by our safety system."
+                )
+            return _FakeResp('{"action":"shell","reason":"ok","commands":[["ls"]]}')
+
+    monkeypatch.setattr(llm_module, "_litellm", lambda: _FakeLitellm)
+    client = LLMClient(model="gpt-5.6-terra", retry_delay=0)
+
+    with pytest.raises(ValueError, match="exactly one"):
+        client.complete(Decision, instructions="sys")
+
+    decision, usage = client.complete(
+        Decision,
+        instructions="sys",
+        messages=[
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "{}"},
+            {"role": "user", "content": "ok"},
+        ],
+    )
+    assert decision.command == ["ls"]
+    assert usage["requests"] == 2
+    assert seen_requests[0]["response_format"] == {"type": "json_object"}
+    assert "max_tokens" not in seen_requests[0]
+    assert "JSON Schema" in seen_requests[0]["messages"][0]["content"]
+    assert [m["role"] for m in seen_requests[0]["messages"]] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+
+    # Safety flag on attempt 1 + empty content on attempt 2 must preserve status="content_policy"
+    mixed = {"count": 0}
+
+    class _FlagThenEmpty:
+        @staticmethod
+        def completion(**_kwargs):
+            mixed["count"] += 1
+            if mixed["count"] == 1:
+                raise RuntimeError("ContentPolicyViolationError: usage policy")
+            return _FakeResp("")
+
+    monkeypatch.setattr(llm_module, "_litellm", lambda: _FlagThenEmpty)
+    with pytest.raises(LLMError) as exc_info:
+        client.complete(Decision, instructions="sys", payload={"a": 1}, max_attempts=2)
+    assert exc_info.value.status == "content_policy"
+
+    # Credit exhaustion must NOT retry
+    credit_calls = {"count": 0}
+
+    class _NoCredit:
+        @staticmethod
+        def completion(**_kwargs):
+            credit_calls["count"] += 1
+            raise RuntimeError("credit_balance_exhausted")
+
+    monkeypatch.setattr(llm_module, "_litellm", lambda: _NoCredit)
+    with pytest.raises(LLMError):
+        client.complete(Decision, instructions="sys", payload={"a": 1}, max_attempts=2)
+    assert credit_calls["count"] == 1
+
+
+def test_agent_batched_commands_runs_all_commands_and_returns_all_outputs(tmp_path: Path) -> None:
+    from pheragent.deployment.history import RunHistory
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("hello deployment\n", encoding="utf-8")
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(
+        f"task:\n"
+        f"  objective: Inspect and mark\n"
+        f"sources:\n"
+        f"  repositories:\n"
+        f"    - {repo}\n"
+        f"environment:\n"
+        f"  type: shell\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "run"
+
+    def _decide(payload: dict, iteration: int):
+        if iteration == 1:
+            return (
+                Decision(
+                    action="shell",
+                    reason="batch reads",
+                    working_directory="repo",
+                    commands=[["ls"], ["cat", "README.md"]],
+                ),
+                {"total_tokens": 10},
+            )
+        if iteration == 2:
+            return (
+                Decision(
+                    action="shell",
+                    reason="mix missing check, mutation, and verification",
+                    working_directory="repo",
+                    commands=[
+                        ["test", "-f", "missing.txt"],
+                        ["touch", "marker.txt"],
+                        ["ls", "marker.txt"],
+                    ],
+                ),
+                {"total_tokens": 10},
+            )
+        shell_seqs = [
+            e["sequence"]
+            for e in RunHistory(out).events()
+            if e["event"] == "shell_result" and e.get("exit_code") == 0
+        ]
+        return (
+            Decision(
+                action="finish",
+                reason="done",
+                deployed=True,
+                verification_events=[shell_seqs[-1]],
+            ),
+            {"total_tokens": 10},
+        )
+
+    report = run_deployment_agent(task_file, out, execute=True, decide=_decide)
+    assert report["status"] == "SUCCESS"
+    shell_events = [e for e in RunHistory(out).events() if e["event"] == "shell_result"]
+    assert [e["command"] for e in shell_events] == [
+        ["ls"],
+        ["cat", "README.md"],
+        ["test", "-f", "missing.txt"],
+        ["touch", "marker.txt"],
+        ["ls", "marker.txt"],
+    ]
+    assert [e["exit_code"] for e in shell_events] == [0, 0, 1, 0, 0]
+    assert (out / "actions" / "0001-01.log").is_file()
+    assert (out / "actions" / "0001-02.log").is_file()
+    assert (out / "actions" / "0002-03.log").is_file()
+
+
+def test_agent_compacts_outputs_after_content_policy_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pheragent.deployment import agent as agent_module
+    from pheragent.deployment.history import RunHistory
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("sensitive-looking benign text\n", encoding="utf-8")
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(
+        f"task:\n"
+        f"  objective: Inspect repo\n"
+        f"sources:\n"
+        f"  repositories:\n"
+        f"    - {repo}\n"
+        f"environment:\n"
+        f"  type: shell\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "run"
+
+    monkeypatch.setattr(agent_module, "check_credentials", lambda *_a, **_kw: None)
+    monkeypatch.setattr(agent_module, "synthesize_runbook", lambda *_a, **_kw: "#!/bin/sh\n")
+    seen_messages: list[list[dict]] = []
+
+    def _fake_complete(self, _cls, *, instructions, messages=None, **_kw):
+        assert messages is not None
+        seen_messages.append(list(messages))
+        if len(seen_messages) == 1:
+            return (
+                Decision(
+                    action="shell",
+                    reason="read readme",
+                    working_directory="repo",
+                    command=["cat", "README.md"],
+                ),
+                {"total_tokens": 10},
+            )
+        if len(seen_messages) == 2:
+            raise LLMError("flagged", status="content_policy")
+        seqs = [
+            e["sequence"]
+            for e in RunHistory(out).events()
+            if e["event"] == "shell_result" and e.get("exit_code") == 0
+        ]
+        return (
+            Decision(action="finish", reason="recovered", deployed=True, verification_events=seqs),
+            {"total_tokens": 10},
+        )
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+    report = run_deployment_agent(task_file, out, execute=True)
+    assert report["status"] == "SUCCESS"
+    assert len(seen_messages) == 3
+    assert '"workspace":' not in seen_messages[0][0]["content"]
+    assert "sensitive-looking benign text" in seen_messages[1][-1]["content"]
+    assert "[output omitted for retry; read " in seen_messages[2][-1]["content"]
+    assert "sensitive-looking benign text" not in seen_messages[2][-1]["content"]
+
+
+def test_usage_extracts_cached_tokens_and_metrics_compute_uncached(tmp_path: Path) -> None:
+    from pheragent.deployment.llm import _extract_usage
+    from pheragent.evaluation.metrics import evaluate_run
+
+    raw = {
+        "prompt_tokens": 1200,
+        "completion_tokens": 80,
+        "total_tokens": 1280,
+        "prompt_tokens_details": {"cached_tokens": 900},
+        "completion_tokens_details": {"reasoning_tokens": 30},
+    }
+    parsed = _extract_usage(raw)
+    assert parsed == {
+        "input_tokens": 1200,
+        "cached_tokens": 900,
+        "output_tokens": 80,
+        "reasoning_tokens": 30,
+        "total_tokens": 1280,
+    }
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "final-report.json").write_text(
+        json.dumps({"status": "SUCCESS", "cycles": 2, "usage": {"requests": 2, **parsed}}),
+        encoding="utf-8",
+    )
+    metrics = evaluate_run(run_dir)
+    assert metrics.input_tokens == 1200
+    assert metrics.cached_tokens == 900
+    assert metrics.uncached_input_tokens == 300
+
+
+def test_system_prompt_and_compact_schema_stay_under_1k_tokens(tmp_path: Path) -> None:
+    from pheragent.deployment.agent import _BASE_INSTRUCTIONS
+    from pheragent.deployment.components import build_instructions, resolve_components
+    from pheragent.deployment.llm import _compact_schema
+
+    insights = tmp_path / "insights.md"
+    insights.write_text(
+        "\n".join(f"- [{20 - i}] Concise operational insight rule number {i}." for i in range(16)),
+        encoding="utf-8",
+    )
+    comps = resolve_components(
+        ["recent_history:10", "repeat_guard:3", "budget", f"insights:{insights}"]
+    )
+    prompt = build_instructions(_BASE_INSTRUCTIONS, comps)
+    schema = json.dumps(_compact_schema(Decision.model_json_schema()), separators=(",", ":"))
+    assert "title" not in schema
+    assert len(prompt) + len(schema) < 4000
+
+
+def test_force_rmtree_removes_readonly_nested_directories(tmp_path: Path) -> None:
+    from pheragent.evaluation.runner import _force_rmtree
+
+    nested = tmp_path / ".sandbox" / "go" / "pkg" / "mod"
+    nested.mkdir(parents=True)
+    ro_file = nested / "go.mod"
+    ro_file.write_text("module example.com/test\n", encoding="utf-8")
+    ro_file.chmod(0o444)
+    nested.chmod(0o555)
+    nested.parent.chmod(0o555)
+
+    _force_rmtree(tmp_path / ".sandbox")
+    assert not (tmp_path / ".sandbox").exists()
+
+
+def test_stream_command_truncates_with_20_80_head_tail_split(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task_file = tmp_path / "task.yaml"
+    _task(task_file, repo)
+    task = DeploymentTask.model_validate(yaml.safe_load(task_file.read_text()))
+
+    payload = "H" * 100 + "M" * 400 + "T" * 200
+    res = _stream_command(
+        [sys.executable, "-c", f"print({payload!r}, end='')"],
+        task,
+        cwd=repo,
+        timeout=10,
+        log_path=tmp_path / "out.log",
+        output_limit=100,
+    )
+    assert res["output_truncated"] is True
+    head_part, _, tail_part = res["stdout"].partition("\n[output characters ")
+    assert len(head_part) == 20
+    assert head_part == "H" * 20
+    assert tail_part.endswith("T" * 80)
+

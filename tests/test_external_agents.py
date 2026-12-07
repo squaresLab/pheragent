@@ -110,6 +110,7 @@ def test_parse_mini_swe_agent_trajectory_extracts_usage_and_shells(tmp_path: Pat
     assert parsed["usage"] == {
         "requests": 2,
         "input_tokens": 1300,
+        "cached_tokens": 0,
         "output_tokens": 110,
         "reasoning_tokens": 20,
         "total_tokens": 1410,
@@ -261,6 +262,7 @@ def test_parse_openhands_sdk_root_conversation_without_double_counting(tmp_path:
     assert parsed["usage"] == {
         "requests": 3,
         "input_tokens": 1400,
+        "cached_tokens": 0,
         "output_tokens": 150,
         "reasoning_tokens": 30,
         "total_tokens": 1550,

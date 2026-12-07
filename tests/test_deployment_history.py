@@ -600,5 +600,60 @@ def test_history_append_redacts_flag_and_dict_secrets_without_corrupting_json(
     assert reloaded[0]["auth"]["token"] == "${TOKEN_REF}"
 
 
+def test_history_multiturn_messages_preserve_batches_prefix_and_compaction(tmp_path: Path) -> None:
+    history = RunHistory(tmp_path)
+    history.append(
+        "decision",
+        iteration=1,
+        value={"action": "shell", "reason": "inspect", "commands": [["ls"], ["pwd"]]},
+    )
+    history.append(
+        "shell_result",
+        iteration=1,
+        command=["ls"],
+        exit_code=0,
+        result={
+            "status": "succeeded",
+            "command": ["ls"],
+            "execution": {
+                "exit_code": 0,
+                "stdout": "README.md\n",
+                "output_log": "actions/0001-01.log",
+            },
+        },
+    )
+    history.append(
+        "shell_result",
+        iteration=1,
+        command=["pwd"],
+        exit_code=0,
+        result={
+            "status": "succeeded",
+            "command": ["pwd"],
+            "execution": {"exit_code": 0, "stdout": "/work\n", "output_log": "actions/0001-02.log"},
+        },
+    )
+
+    recent = history.recent_decisions(limit=10)
+    assert len(recent) == 1
+    assert [r["command"] for r in recent[0]["results"]] == [["ls"], ["pwd"]]
+
+    task_ctx = {"objective": "Deploy app"}
+    msgs = history.conversation_messages(
+        task_ctx, limit=10, tail_notes={"remaining_budget": {"requests": 9}}
+    )
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+    assert "Deploy app" in msgs[0]["content"]
+    assert "remaining_budget" not in msgs[0]["content"]
+    assert "README.md" in msgs[2]["content"]
+    assert "/work" in msgs[2]["content"]
+    assert "remaining_budget" in msgs[2]["content"]
+
+    compact = history.conversation_messages(task_ctx, limit=10, compact_outputs=True)
+    assert "[output omitted for retry; read actions/0001-01.log]" in compact[2]["content"]
+    assert "README.md" not in compact[2]["content"]
+
+
+
 
 

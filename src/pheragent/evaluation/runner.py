@@ -204,9 +204,9 @@ def run_suite(
                     trial_failed = True
                     raise
                 finally:
-                    shutil.rmtree(run_dir / "workspace", ignore_errors=True)
-                    shutil.rmtree(run_dir / ".sandbox", ignore_errors=True)
-                    shutil.rmtree(run_dir / ".config", ignore_errors=True)
+                    _force_rmtree(run_dir / "workspace")
+                    _force_rmtree(run_dir / ".sandbox")
+                    _force_rmtree(run_dir / ".config")
                     if teardown:
                         with console.phase(f"Cleaning up {task_spec.name}"):
                             code, err = _run_shell(
@@ -335,6 +335,22 @@ def _resolve_task_path(suite_dir: Path, task_path: Path) -> Path:
         return task_path
     candidate = (suite_dir / task_path).resolve()
     return candidate if candidate.exists() else task_path.resolve()
+
+
+def _force_rmtree(path: Path) -> None:
+    """Remove a scratch directory even if tools like Go marked files/dirs read-only."""
+    if not path.exists():
+        return
+
+    def _make_writable(func, target: str, _exc: BaseException) -> None:
+        try:
+            os.chmod(os.path.dirname(target), 0o700)
+            os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onexc=_make_writable)
 
 
 def _resolve_script(explicit: str | None, task_path: Path, filename: str) -> str | None:

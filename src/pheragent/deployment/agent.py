@@ -21,55 +21,24 @@ from .serialization import load_yaml, write_json, write_yaml
 from .sources import DeploymentSources
 from .task import Decision, DeploymentTask
 
-_BASE_INSTRUCTIONS = """You are a senior DevOps engineer progressively deploying a system.
+_BASE_INSTRUCTIONS = """You are a senior DevOps engineer deploying a system to the declared target.
 
-The task objective is authoritative. The context supplies source workspace paths and task
-constraints. Start by finding deployment entrypoints and observing the target.
+Follow the task objective and constraints. Output ONE JSON object per turn:
+- shell: run 1 to 6 argv commands in commands (e.g., [["ls"], ["cat", "README.md"]]). All commands
+  run in order and every output is returned. Commands are argv, not shell pipelines; prefer concise
+  flags (rg -n, --format, --tail 40) over dumping huge files or raw JSON. Set working_directory to
+  a short relative workspace path (e.g., "repo-name") or null for workspace root.
+- ask: request external user-owned values that cannot be generated locally (mark secrets sensitive;
+  generate local secrets yourself instead of asking).
+- finish: end once verified or confirmed blocked. Set deployed=true with verification_events citing
+  passing verification shell event numbers; or deployed=false with reason explaining the blocker
+  and needed human step.
 
-Make one decision per turn.
-CRITICAL: Output exactly ONE single JSON object representing your immediate next decision.
-Do NOT output multiple JSON objects, a list of decisions, or future steps. Wait for the
-execution result before making the next decision.
-- shell: run one ordinary argv command such as ls, find, rg, wc, sed, git, docker, kubectl,
-  helm, terraform, ansible, make, or a repository script. Commands are argv, not shell pipelines.
-- ask: request one atomic external user-owned value that cannot be generated locally. Use a stable
-  input name and mark secrets sensitive; generate fresh local secrets yourself instead of asking.
-- finish: end the run once the deployment is verified or confirmed blocked. Set deployed=true
-  with verification_events citing the successful post-install verification shell event sequence
-  numbers; or set deployed=false with reason stating what is blocked and the human step needed.
-
-Source inspection: use standard read-only inspection and search commands over existing files or
-directories to locate entrypoints, configuration, environment variables, and startup instructions
-before reading large files in slices. Do not include shell quote characters or shell pipelines in
-argv. A slice is not the whole file. If output is truncated, the feedback gives the full log path
-and omitted range; read what is missing before deciding that information is absent. Prefer
-high-signal files, and do not reread unchanged sections without a new question. Original sources
-remain untouched; commands run in a per-run workspace. working_directory is an ordinary path
-inside it, such as repo-name/deploy, and defaults to the workspace root.
-
-Verification must use executable checks whose success directly proves the required runtime
-condition. A command that only lists or reports state is not proof merely because it exits zero;
-interpret its output and prefer a predicate that exits nonzero when the condition is absent.
-Before finishing with deployed=true, let transient starting, pending, or unknown states settle
-with bounded waits (e.g., 60 to 120 seconds before inspecting logs), verify each required
-component is ready, and verify intended user-visible or health behavior when available. One
-healthy endpoint does not prove that an aggregate system is deployed.
-
-Complete the task's deliverables; repository guidance explains how but does not replace the
-task. Prefer repository-defined entrypoints. Preserve successful repairs as short reusable
-patterns. If runtime behavior contradicts source, inspect the running artifact, then prefer
-the smallest source-defined rebuild, reconfiguration, or redeployment.
-
-A failed command is feedback. Diagnose it in the next turn, change the state or approach, and
-continue. Once evidence establishes the root cause, stop investigating and attempt the smallest
-safe source-supported repair. Make another observation only when one unresolved question could
-change the next action. Before finishing with deployed=false, check for an analogous
-successful repair, then check sources for a local build, configuration, or deployment action,
-and attempt it when safe. Work is blocked only after an actual policy denial, missing required
-input, failed repair, or confirmed absence of a source-supported action. A local build using a
-repository-declared artifact name is not an external version-policy change. Unknown commands are
-permitted; destructive, host, cloud, target, namespace, secret, and public-boundary changes may
-require human approval."""
+Start by locating deployment entrypoints and observing target state. Prefer repository-defined
+entrypoints and minimal source-supported repairs. Once required services are running and the task's
+acceptance checks pass, finish immediately without extra unrequested edits. Respect all task
+constraints; finish with deployed=false only after confirming a policy block, missing required
+input, or exhausted safe repairs."""
 
 
 def _restored_state(history: RunHistory) -> tuple[dict, dict, int]:
@@ -115,7 +84,14 @@ def _shared_source_cache(output: Path) -> Path:
     return output.parent / ".source-cache"
 
 
-def _report_shell_step(iteration: int, max_cycles: int, decision: Decision, result: dict) -> None:
+def _report_shell_step(
+    iteration: int,
+    max_cycles: int,
+    decision: Decision,
+    result: dict,
+    *,
+    command: list[str] | None = None,
+) -> None:
     status = result.get("status", "")
     execution = result.get("execution", {})
     ok = status == "succeeded"
@@ -128,7 +104,8 @@ def _report_shell_step(iteration: int, max_cycles: int, decision: Decision, resu
         meta = f"exit {exit_code}"
     elif not ok and status:
         meta = status.replace("_", " ")
-    cmd_text = redact_secrets(shlex.join(result.get("command", decision.command)))
+    active_command = result.get("command") or command or decision.command
+    cmd_text = redact_secrets(shlex.join(active_command))
     summary = redact_secrets(decision.reason) or cmd_text
     detail = None
     if not ok:
@@ -158,6 +135,125 @@ def _report_shell_step(iteration: int, max_cycles: int, decision: Decision, resu
         detail=detail,
         log_path=execution.get("output_log"),
     )
+
+
+def _request_decision(
+    client: LLMClient,
+    history: RunHistory,
+    *,
+    instructions: str,
+    task_context: dict,
+    payload: dict,
+    max_cycles: int,
+    iteration: int,
+    decide=None,
+) -> tuple[Decision, dict[str, int]]:
+    if decide is not None:
+        return decide(payload, iteration)
+    chat_task = {k: v for k, v in task_context.items() if k != "workspace"}
+    tail_notes = {
+        k: v
+        for k, v in payload.items()
+        if k not in {"task", "recent_history", "remaining_budget"}
+    }
+
+    def on_attempt(attempt: dict) -> None:
+        history.append(
+            "model_attempt",
+            iteration=iteration,
+            **{key: value for key, value in attempt.items() if key != "usage"},
+            token_usage=attempt.get("usage", {}),
+        )
+
+    messages = history.conversation_messages(
+        chat_task, max_cycles=max_cycles, tail_notes=tail_notes
+    )
+    try:
+        return client.complete(
+            Decision,
+            instructions=instructions,
+            messages=messages,
+            on_attempt=on_attempt,
+        )
+    except LLMError as exc:
+        if exc.status != "content_policy":
+            raise
+        history.append("model_retry", iteration=iteration, reason="content_policy_compaction")
+        compact_messages = history.conversation_messages(
+            chat_task,
+            max_cycles=max_cycles,
+            tail_notes=tail_notes,
+            compact_outputs=True,
+        )
+        return client.complete(
+            Decision,
+            instructions=instructions,
+            messages=compact_messages,
+            on_attempt=on_attempt,
+        )
+
+
+def _execute_shell_turn(
+    decision: Decision,
+    task: DeploymentTask,
+    sources,
+    *,
+    ctx: TurnContext,
+    active_components: Sequence[HarnessComponent],
+    execute: bool,
+    deadline: float,
+    sandbox: Sandbox | None,
+) -> dict:
+    """Run every validated argv command in one shell turn and return all outputs."""
+    commands = decision.shell_commands()
+    for component in active_components:
+        component.before_shell(ctx)
+
+    latest_feedback: dict = {}
+    for step_index, cmd in enumerate(commands, start=1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        log_name = (
+            f"{ctx.iteration:04d}.log"
+            if len(commands) == 1
+            else f"{ctx.iteration:04d}-{step_index:02d}.log"
+        )
+        result = execute_command(
+            decision,
+            task,
+            sources,
+            ctx.output / "workspace",
+            command=cmd,
+            enabled=execute,
+            timeout=max(1, int(remaining)),
+            log_path=ctx.output / "actions" / log_name,
+            sandbox=sandbox,
+            on_event=lambda event, data, _iteration=ctx.iteration: ctx.history.append(
+                event, iteration=_iteration, **data
+            ),
+        )
+        _report_shell_step(ctx.iteration, task.budgets.max_cycles, decision, result, command=cmd)
+        extra_fields: dict = {}
+        for component in active_components:
+            component.after_shell(ctx, decision, result, extra_fields)
+
+        execution = result.get("execution", {})
+        event = ctx.history.append(
+            "shell_result",
+            iteration=ctx.iteration,
+            command=result.get("command", cmd),
+            working_directory=result.get("working_directory", decision.working_directory),
+            state_changing=result.get("state_changing", False),
+            exit_code=execution.get("exit_code"),
+            result=result,
+            **extra_fields,
+        )
+        latest_feedback = {**result, "event_sequence": event["sequence"]}
+
+    for component in active_components:
+        component.after_shell_logged(ctx)
+    return latest_feedback
 
 
 def run_deployment_agent(
@@ -233,9 +329,9 @@ def run_deployment_agent(
     status, reason = "BUDGET_EXHAUSTED", "request budget exhausted"
     iteration = start_iteration
 
+    deadline = started + task.budgets.max_runtime_minutes * 60
     for iteration in range(start_iteration + 1, task.budgets.max_cycles + 1):
-        elapsed = time.monotonic() - started
-        remaining_seconds = task.budgets.max_runtime_minutes * 60 - elapsed
+        remaining_seconds = deadline - time.monotonic()
         if remaining_seconds <= 0:
             reason = "runtime budget exhausted"
             break
@@ -269,20 +365,15 @@ def run_deployment_agent(
         )
         try:
             with console.phase(f"Thinking ({model} · {iteration}/{task.budgets.max_cycles})"):
-                decision, call_usage = (
-                    decide(payload, iteration)
-                    if decide
-                    else client.complete(
-                        Decision,
-                        instructions=instructions,
-                        payload=payload,
-                        on_attempt=lambda attempt, _iteration=iteration: history.append(
-                            "model_attempt",
-                            iteration=_iteration,
-                            **{key: value for key, value in attempt.items() if key != "usage"},
-                            token_usage=attempt.get("usage", {}),
-                        ),
-                    )
+                decision, call_usage = _request_decision(
+                    client,
+                    history,
+                    instructions=instructions,
+                    task_context=task_context,
+                    payload=payload,
+                    max_cycles=task.budgets.max_cycles,
+                    iteration=iteration,
+                    decide=decide,
                 )
         except Exception as exc:
             history.append(
@@ -389,40 +480,16 @@ def run_deployment_agent(
             history.append("input_result", iteration=iteration, result=latest_feedback)
             continue
 
-        for component in active_components:
-            component.before_shell(ctx)
-        result = execute_command(
+        latest_feedback = _execute_shell_turn(
             decision,
             task,
             sources,
-            output / "workspace",
-            enabled=execute,
-            timeout=max(1, min(1800, int(remaining_seconds))),
-            log_path=output / "actions" / f"{iteration:04d}.log",
+            ctx=ctx,
+            active_components=active_components,
+            execute=execute,
+            deadline=deadline,
             sandbox=active_sandbox,
-            on_event=lambda event, data, _iteration=iteration: history.append(
-                event, iteration=_iteration, **data
-            ),
         )
-        _report_shell_step(iteration, task.budgets.max_cycles, decision, result)
-        extra_fields: dict = {}
-        for component in active_components:
-            component.after_shell(ctx, decision, result, extra_fields)
-
-        execution = result.get("execution", {})
-        event = history.append(
-            "shell_result",
-            iteration=iteration,
-            command=result.get("command", decision.command),
-            working_directory=result.get("working_directory", decision.working_directory),
-            state_changing=result.get("state_changing", False),
-            exit_code=execution.get("exit_code"),
-            result=result,
-            **extra_fields,
-        )
-        latest_feedback = {**result, "event_sequence": event["sequence"]}
-        for component in active_components:
-            component.after_shell_logged(ctx)
 
     workspace_diff = sources.workspace_diff(output / "workspace")
     if workspace_diff:
