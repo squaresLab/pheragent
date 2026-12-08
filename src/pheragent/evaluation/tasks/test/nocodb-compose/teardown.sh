@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-for proj in nocodb 2_pg; do
+for proj in nocodb 2_pg 1_auto_upstall; do
   ids=$(docker ps -aq --filter "label=com.docker.compose.project=$proj")
   if [ -n "$ids" ]; then
     docker rm -f $ids >/dev/null

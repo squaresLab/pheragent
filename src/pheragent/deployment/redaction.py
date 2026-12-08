@@ -18,7 +18,7 @@ _KEY_VALUE_PATTERN = re.compile(
 _INLINE_ENV_PATTERN = re.compile(
     rf"(?i)(?:(?<=^)|(?<=[ \t]))"
     rf"(?P<prefix>(?:(?:-e|--env)[ \t]+)?[A-Za-z0-9_]*{_SENSITIVE_NAME}[A-Za-z0-9_]*=)"
-    r"""(?P<value>\$\([^)\n]*\)|"[^"\n]*"|'[^'\n]*'|[^\s"'`]+)"""
+    r"""(?P<value>\$\((?:'[^'\n]*'|"[^"\n]*"|[^()\n]|\([^()\n]*\))*\)|"[^"\n]*"|'[^'\n]*'|[^\s"'`]+)"""
 )
 _FLAG_PATTERN = re.compile(rf"(?i)(?P<prefix>--{_SENSITIVE_NAME}(?:=|[ \t]+))(?P<value>[^\s]+)")
 _JSON_SECRET_PATTERN = re.compile(

@@ -28,7 +28,9 @@ class RunMetrics(BaseModel):
     components_deployed: int = 0
     components_not_deployed: int = 0
     check_pass: bool | None = None
+    first_pass_replay_pass: bool | None = None
     runbook_replay_pass: bool | None = None
+    runbook_replay_attempts: int = 0
     replay_exit_code: int | None = None
     replay_duration_seconds: float | None = None
     replay_error: str | None = None
@@ -202,7 +204,8 @@ def evaluate_run(
 ) -> RunMetrics:
     """Compute all deterministic post-run metrics from a deployment run directory."""
     run_dir = run_dir.resolve()
-    events = RunHistory(run_dir).events()
+    history = RunHistory(run_dir)
+    events = history.events()
     report = _load_json(run_dir / "final-report.json")
     runbook_text = _read_text(run_dir / "runbook.sh")
     diff_text = _read_text(run_dir / "workspace.diff")
@@ -211,7 +214,7 @@ def evaluate_run(
     shells = [event for event in events if event.get("event") == "shell_result"]
     components = report.get("components") or []
 
-    usage = _total_usage(report, decisions)
+    usage = _total_usage(report, decisions, history.usage())
     per_turn_inputs = [
         int(event.get("usage", {}).get("input_tokens", 0))
         for event in decisions
@@ -227,7 +230,9 @@ def evaluate_run(
     status = str(report.get("status") or "UNKNOWN")
     task = load_run_task(run_dir) if (verify or replay) else None
     check_pass: bool | None = None
+    first_pass_replay_pass: bool | None = None
     replay_pass: bool | None = None
+    replay_attempts = 0
     replay_exit_code: int | None = None
     replay_duration: float | None = None
     replay_error: str | None = None
@@ -244,7 +249,9 @@ def evaluate_run(
             timeout=timeout,
             source_base=source_base,
         )
+        first_pass_replay_pass = outcome.passed
         replay_pass = outcome.passed
+        replay_attempts = 1
         replay_exit_code = outcome.exit_code
         replay_duration = outcome.duration_seconds
         replay_error = outcome.error
@@ -264,7 +271,9 @@ def evaluate_run(
         components_deployed=sum(1 for item in components if item.get("deployed")),
         components_not_deployed=sum(1 for item in components if not item.get("deployed")),
         check_pass=check_pass,
+        first_pass_replay_pass=first_pass_replay_pass,
         runbook_replay_pass=replay_pass,
+        runbook_replay_attempts=replay_attempts,
         replay_exit_code=replay_exit_code,
         replay_duration_seconds=replay_duration,
         replay_error=replay_error,
@@ -407,7 +416,9 @@ def _count_diff_lines(diff_text: str) -> int:
     )
 
 
-def _total_usage(report: dict, decisions: list[dict]) -> dict[str, int]:
+def _total_usage(
+    report: dict, decisions: list[dict], history_usage: dict[str, int] | None = None
+) -> dict[str, int]:
     keys = (
         "requests",
         "input_tokens",
@@ -417,8 +428,19 @@ def _total_usage(report: dict, decisions: list[dict]) -> dict[str, int]:
         "total_tokens",
     )
     raw = report.get("usage")
-    if isinstance(raw, dict) and raw:
-        return {key: int(raw.get(key) or 0) for key in keys}
+    report_totals = (
+        {key: int(raw.get(key) or 0) for key in keys} if isinstance(raw, dict) and raw else None
+    )
+    history_totals = (
+        {key: int(history_usage.get(key) or 0) for key in keys} if history_usage else None
+    )
+    # Prefer RunHistory totals whenever post-report events (e.g. runbook_repaired) added tokens.
+    if history_totals and (
+        report_totals is None or history_totals["total_tokens"] >= report_totals["total_tokens"]
+    ):
+        return history_totals
+    if report_totals is not None:
+        return report_totals
     totals = {key: 0 for key in keys}
     for event in decisions:
         usage = event.get("usage") or {}

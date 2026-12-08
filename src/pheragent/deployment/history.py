@@ -314,12 +314,20 @@ class RunHistory:
             is_git = source.get("kind") == "git" or bool(source.get("resolved_revision"))
             if is_git and source.get("resolved_revision"):
                 git_revision = shlex.quote(source["resolved_revision"])
+                git_url = shlex.quote(location)
                 lines.extend(
                     [
                         f"if [ ! -d {path}/.git ]; then",
-                        f"  git clone {shlex.quote(location)} {path}",
+                        f"  git init -q {path}",
+                        f"  git -C {path} remote add origin {git_url}",
                         "fi",
-                        f"git -C {path} checkout -q {git_revision}",
+                        f'if [ "$(git -C {path} rev-parse HEAD 2>/dev/null || true)" '
+                        f"!= {git_revision} ]; then",
+                        f"  git -C {path} fetch -q --depth 1 origin {git_revision} 2>/dev/null "
+                        f"|| git -C {path} fetch -q --filter=blob:none origin 2>/dev/null "
+                        f"|| git -C {path} fetch -q origin",
+                        f"  git -C {path} checkout -q {git_revision}",
+                        "fi",
                         f'test "$(git -C {path} rev-parse HEAD)" = {git_revision}',
                     ]
                 )

@@ -193,7 +193,9 @@ def test_runbook_contains_only_successful_recorded_changes(tmp_path: Path) -> No
     runbook = history.runbook(task)
 
     assert "https://example.invalid/repo.git @ " + "a" * 40 in runbook
-    assert 'git clone https://example.invalid/repo.git "$WORKSPACE"/repo' in runbook
+    assert 'git init -q "$WORKSPACE"/repo' in runbook
+    assert 'git -C "$WORKSPACE"/repo remote add origin https://example.invalid/repo.git' in runbook
+    assert 'git -C "$WORKSPACE"/repo fetch -q --depth 1 origin ' + "a" * 40 in runbook
     assert 'git -C "$WORKSPACE"/repo checkout -q ' + "a" * 40 in runbook
     # Deterministic extraction captures earlier config tweaks automatically.
     assert "sed -i s/old/new/ install.sh" in runbook
@@ -552,32 +554,45 @@ def test_synthesize_runbook_preserves_deterministic_envelope_and_logs_usage(
 
     def _fake_complete(self, _model_cls, *, instructions, payload, **_kw):
         seen_payloads.append(payload)
+        if len(seen_payloads) == 1:
+            return (
+                RunbookDraft(
+                    script=(
+                        "```sh\n"
+                        "#!/bin/sh\n"
+                        "set -eu\n"
+                        '(cd "$WORKSPACE"/app && helm upgrade --install app ./chart --wait)\n'
+                        "export API_TOKEN=super-secret-value\n"
+                        "```"
+                    )
+                ),
+                {"input_tokens": 120, "output_tokens": 40, "total_tokens": 160, "requests": 1},
+            )
         return (
             RunbookDraft(
                 script=(
-                    "```sh\n"
-                    "#!/bin/sh\n"
-                    "set -eu\n"
                     '(cd "$WORKSPACE"/app && helm upgrade --install app ./chart --wait)\n'
-                    "export API_TOKEN=super-secret-value\n"
-                    "```"
+                    'export API_TOKEN="$(openssl rand -hex 16)"\n'
                 )
             ),
-            {"input_tokens": 120, "output_tokens": 40, "total_tokens": 160, "requests": 1},
+            {"input_tokens": 100, "output_tokens": 30, "total_tokens": 130, "requests": 1},
         )
 
     monkeypatch.setattr(LLMClient, "complete", _fake_complete)
     script = synthesize_runbook(tmp_path, history, task, model="gpt-5.6-terra")
 
     assert 'KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"' in script
-    assert "git -C \"$WORKSPACE\"/app checkout -q deadbeef1234" in script
-    assert "(cd \"$WORKSPACE\"/app && helm upgrade --install app ./chart --wait)" in script
+    assert 'git -C "$WORKSPACE"/app checkout -q deadbeef1234' in script
+    assert '(cd "$WORKSPACE"/app && helm upgrade --install app ./chart --wait)' in script
     assert "super-secret-value" not in script
+    assert "[REDACTED]" not in script
+    assert "openssl rand -hex 16" in script
     assert "```" not in script
     assert script.count("#!/bin/sh") == 1
-    assert "(cd \"$WORKSPACE\" && kubectl --context kind-eval -n app get pods)" in script
+    assert '(cd "$WORKSPACE" && kubectl --context kind-eval -n app get pods)' in script
     assert seen_payloads[0]["workspace_diff"] == "+replicas: 2\n"
-    assert history.usage()["total_tokens"] == 160
+    assert "[REDACTED]" in seen_payloads[1]["validation_error"]
+    assert history.usage()["total_tokens"] == 290
 
 
 def test_history_append_redacts_flag_and_dict_secrets_without_corrupting_json(
@@ -652,6 +667,128 @@ def test_history_multiturn_messages_preserve_batches_prefix_and_compaction(tmp_p
     compact = history.conversation_messages(task_ctx, limit=10, compact_outputs=True)
     assert "[output omitted for retry; read actions/0001-01.log]" in compact[2]["content"]
     assert "README.md" not in compact[2]["content"]
+
+
+def test_redact_secrets_preserves_nested_paren_runtime_generators() -> None:
+    from pheragent.deployment.redaction import redact_secrets
+
+    gen = "MINIO_ROOT_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_urlsafe(16))')"
+    assert redact_secrets(gen) == gen
+
+    inline = (
+        "docker run -d -p 9000:9000 "
+        "-e MINIO_ROOT_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(16))') "
+        "minio:latest"
+    )
+    assert redact_secrets(inline) == inline
+
+    leaked = "MINIO_ROOT_PASSWORD=$(echo literal-secret)"
+    assert redact_secrets(leaked) == "MINIO_ROOT_PASSWORD=[REDACTED]"
+
+
+def test_synthesize_and_repair_runbook_validate_posix_syntax(tmp_path: Path, monkeypatch) -> None:
+    from pheragent.deployment.llm import LLMClient
+    from pheragent.deployment.runbook import RunbookDraft, repair_runbook, synthesize_runbook
+
+    history = RunHistory(tmp_path)
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy demo"},
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    calls: list[dict] = []
+
+    def _fake_complete(self, _model_cls, *, instructions, payload, **_kw):
+        calls.append(payload)
+        if len(calls) == 1:
+            # Missing closing brace — should fail sh -n and trigger syntax repair.
+            return (
+                RunbookDraft(script='(cd "$WORKSPACE" && {\n  echo hi\n)'),
+                {"input_tokens": 50, "output_tokens": 20, "total_tokens": 70, "requests": 1},
+            )
+        return (
+            RunbookDraft(script='(cd "$WORKSPACE" && echo hi)'),
+            {"input_tokens": 60, "output_tokens": 20, "total_tokens": 80, "requests": 1},
+        )
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+    script = synthesize_runbook(tmp_path, history, task, model="gpt-5.6-terra")
+
+    assert len(calls) == 2
+    assert "POSIX sh syntax error" in calls[1]["validation_error"]
+    assert '(cd "$WORKSPACE" && echo hi)' in script
+
+    repaired = repair_runbook(
+        tmp_path,
+        history,
+        task,
+        model="gpt-5.6-terra",
+        current_script=script,
+        error="exit 1: container unhealthy",
+    )
+    assert '(cd "$WORKSPACE" && echo hi)' in repaired
+    assert calls[2]["validation_error"] == "exit 1: container unhealthy"
+    assert history.usage()["total_tokens"] == 230
+
+
+def test_runbook_header_shallow_git_fetch_checks_out_pinned_sha(tmp_path: Path) -> None:
+    import subprocess
+
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    subprocess.run(["git", "init", "-q", str(remote)], check=True)
+    subprocess.run(["git", "-C", str(remote), "config", "user.email", "t@e.st"], check=True)
+    subprocess.run(["git", "-C", str(remote), "config", "user.name", "Test"], check=True)
+    (remote / "app.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(remote), "add", "app.txt"], check=True)
+    subprocess.run(["git", "-C", str(remote), "commit", "-q", "-m", "v1"], check=True)
+    sha1 = subprocess.check_output(
+        ["git", "-C", str(remote), "rev-parse", "HEAD"], text=True
+    ).strip()
+    (remote / "app.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(remote), "commit", "-q", "-am", "v2"], check=True)
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    history = RunHistory(run_dir)
+    history.append(
+        "sources_acquired",
+        sources={
+            "sources": [
+                {
+                    "id": "demo",
+                    "kind": "git",
+                    "location": str(remote),
+                    "resolved_revision": sha1,
+                }
+            ]
+        },
+    )
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy demo"},
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    header_lines, gaps = history.runbook_header(task)
+    assert not gaps
+    script_path = run_dir / "runbook.sh"
+    script_path.write_text("\n".join(header_lines) + "\n", encoding="utf-8")
+
+    ws = tmp_path / "ws"
+    completed = subprocess.run(
+        ["sh", str(script_path)],
+        env={"PATH": "/usr/bin:/bin", "RUNBOOK_WORKSPACE": str(ws)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert (ws / "demo" / "app.txt").read_text(encoding="utf-8") == "v1\n"
+
 
 
 

@@ -30,15 +30,12 @@ Follow the task objective and constraints. Output ONE JSON object per turn:
   a short relative workspace path (e.g., "repo-name") or null for workspace root.
 - ask: request external user-owned values that cannot be generated locally (mark secrets sensitive;
   generate local secrets yourself instead of asking).
-- finish: end once verified or confirmed blocked. Set deployed=true with verification_events citing
-  passing verification shell event numbers; or deployed=false with reason explaining the blocker
-  and needed human step.
+- finish: set deployed=true with verification_events citing passing verification shell event
+  numbers once required services are running and the task's acceptance checks pass.
 
 Start by locating deployment entrypoints and observing target state. Prefer repository-defined
-entrypoints and minimal source-supported repairs. Once required services are running and the task's
-acceptance checks pass, finish immediately without extra unrequested edits. Respect all task
-constraints; finish with deployed=false only after confirming a policy block, missing required
-input, or exhausted safe repairs."""
+entrypoints and minimal source-supported repairs. Respect all task constraints, and finish
+immediately once the acceptance checks pass without extra unrequested edits."""
 
 
 def _restored_state(history: RunHistory) -> tuple[dict, dict, int]:

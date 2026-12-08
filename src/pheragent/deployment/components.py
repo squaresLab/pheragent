@@ -154,8 +154,7 @@ class RepeatGuardComponent(HarnessComponent):
         if self._counts[key] >= self.limit:
             result["repeat_limit"] = (
                 f"This command produced the same result {self.limit} times. "
-                "Change the state or approach, "
-                "or finish with deployed=false and explain the required human step in reason."
+                "Change the state or approach."
             )
 
 

@@ -979,3 +979,272 @@ def test_run_suite_resumes_by_skipping_completed_trials_and_cleaning_partials(
     assert all(r.status == "SUCCESS" and r.check_pass is True for r in result.runs)
     assert result.aggregates[0].trials == 2
     assert result.aggregates[0].successes == 2
+
+
+def test_run_suite_repairs_failed_replay_and_stops_on_first_pass(tmp_path: Path) -> None:
+    marker = tmp_path / "deployed.txt"
+    src_dir = tmp_path / "repo"
+    src_dir.mkdir()
+    (src_dir / "README.md").write_text("demo\n", encoding="utf-8")
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(
+        f"""
+task:
+  objective: Create marker file
+  check:
+    - test -f {marker}
+sources:
+  repositories:
+    - {src_dir}
+environment:
+  type: shell
+""",
+        encoding="utf-8",
+    )
+    suite_file = tmp_path / "suite.yaml"
+    suite_file.write_text(
+        f"""
+name: replay-repair-test
+model: test-model
+trials: 1
+replay: true
+replay_repairs: 2
+tasks:
+  - name: demo
+    task: {task_file}
+    teardown: rm -f {marker}
+variants:
+  lean: [recent_history:10, budget]
+""",
+        encoding="utf-8",
+    )
+
+    def decide(payload, iteration):
+        if iteration == 1:
+            return (
+                Decision(
+                    reason="create marker",
+                    action="shell",
+                    commands=[["sh", "-c", f"touch {marker}"]],
+                ),
+                {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "requests": 1},
+            )
+        # Emit finish without component_recorded so fallback runbook fails replay first time.
+        return (
+            Decision(
+                reason="done",
+                action="finish",
+                deployed=True,
+                verification_events=[payload["recent_history"][-1]["result"]["event_sequence"]],
+            ),
+            {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120, "requests": 1},
+        )
+
+    repair_calls: list[str] = []
+
+    def fake_repair(_run_dir, history, _task, *, model, current_script, error):
+        repair_calls.append(error)
+        history.append(
+            "runbook_repaired",
+            model=model,
+            attempt=len(repair_calls),
+            usage={"input_tokens": 80, "output_tokens": 20, "total_tokens": 100, "requests": 1},
+        )
+        return f"#!/bin/sh\nset -eu\ntouch {marker}\n"
+
+    result = run_suite(
+        suite_file, tmp_path / "out", decide=decide, repair=fake_repair, sandbox=False
+    )
+
+    assert len(repair_calls) == 1  # Stopped immediately once replay passed (did not use retry 2)
+    run = result.runs[0]
+    assert run.first_pass_replay_pass is False
+    assert run.runbook_replay_pass is True
+    assert run.runbook_replay_attempts == 2
+    assert run.false_positive is False
+    assert run.total_tokens == 340  # 120 + 120 + 100 repair tokens accounted for
+
+
+def test_repair_failed_replay_skips_teardown_infra_errors(tmp_path: Path) -> None:
+    from pheragent.evaluation.runner import _repair_failed_replay
+
+    called = False
+
+    def should_not_run(*_a, **_kw):
+        nonlocal called
+        called = True
+        return "#!/bin/sh\n"
+
+    metrics = RunMetrics(
+        run_name="lean__demo__t1",
+        status="SUCCESS",
+        check_pass=True,
+        first_pass_replay_pass=False,
+        runbook_replay_pass=False,
+        runbook_replay_attempts=1,
+        replay_error="teardown failed: exit 1",
+    )
+    updated = _repair_failed_replay(
+        tmp_path,
+        metrics,
+        model="test-model",
+        max_repairs=2,
+        setup=None,
+        teardown=None,
+        timeout=60,
+        source_base=None,
+        repair_fn=should_not_run,
+    )
+    assert not called
+    assert updated.runbook_replay_pass is False
+    assert updated.runbook_replay_attempts == 1
+
+
+def test_force_rmtree_falls_back_to_container_cleanup_when_host_unlink_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pheragent.evaluation import replay as replay_module
+
+    target = tmp_path / "locked"
+    sub = target / "sub"
+    sub.mkdir(parents=True)
+    (sub / "root.log").write_text("x", encoding="utf-8")
+
+    real_rmtree = replay_module.shutil.rmtree
+    rmtree_calls = 0
+
+    def fake_rmtree(path, onexc=None):
+        nonlocal rmtree_calls
+        rmtree_calls += 1
+        if rmtree_calls == 1 and onexc is not None:
+            def _deny(_p):
+                raise PermissionError("root-owned")
+
+            onexc(_deny, str(sub), PermissionError())
+            return
+        real_rmtree(path, onexc=onexc)
+
+    docker_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kw):
+        docker_cmds.append(cmd)
+        real_rmtree(sub)
+        return type("Proc", (), {"returncode": 0})()
+
+    monkeypatch.setattr(replay_module.shutil, "rmtree", fake_rmtree)
+    monkeypatch.setattr(replay_module.subprocess, "run", fake_run)
+
+    replay_module.force_rmtree(target)
+
+    assert len(docker_cmds) == 1
+    assert f"{target.resolve()}:/target" in docker_cmds[0]
+    assert not target.exists()
+
+
+def test_replay_runbook_error_preserves_stdout_stderr_and_diagnostics(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pheragent.deployment.task import DeploymentTask
+    from pheragent.evaluation import replay as replay_module
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "runbook.sh").write_text(
+        "#!/bin/sh\nset -eu\necho 'Waiting for frontend rollout...'\n"
+        "echo 'error: timed out waiting for the condition' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy demo"},
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "kubernetes", "context": "kind-eval"},
+        }
+    )
+    monkeypatch.setattr(
+        replay_module,
+        "_quick_capture",
+        lambda argv: "boutique frontend-abc 0/1 ContainerCreating 0 5m"
+        if argv[0] == "kubectl"
+        else "",
+    )
+
+    outcome = replay_module.replay_runbook(run_dir, task, timeout=30)
+
+    assert outcome.passed is False
+    assert outcome.error is not None
+    assert "Waiting for frontend rollout..." in outcome.error
+    assert "error: timed out waiting for the condition" in outcome.error
+    assert "ContainerCreating" in outcome.error
+
+
+def test_analyze_trajectories_classifies_intents_errors_and_blocks_test_split(
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from pheragent.evaluation.analyze import analyze_trajectories, render_analysis
+
+    run_dir = tmp_path / "val" / "demo__t1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "eval-metrics.json").write_text(
+        json.dumps(
+            {
+                "run_name": "demo__t1",
+                "status": "SUCCESS",
+                "runbook_replay_pass": False,
+                "replay_error": "Syntax error: ')' unexpected",
+            }
+        ),
+        encoding="utf-8",
+    )
+    history = RunHistory(run_dir)
+    history.append(
+        "shell_result",
+        command=["ls", "-la"],
+        state_changing=False,
+        exit_code=0,
+        duration_seconds=0.1,
+    )
+    history.append(
+        "shell_result",
+        command=["docker", "compose", "up", "-d"],
+        state_changing=True,
+        exit_code=1,
+        duration_seconds=2.0,
+        result={"execution": {"stderr": "pull access denied for app"}, "repeat_limit": "warn"},
+    )
+    history.append(
+        "shell_result",
+        command=["curl", "-fsS", "http://localhost:8080"],
+        state_changing=False,
+        exit_code=0,
+        duration_seconds=0.5,
+    )
+    history.append(
+        "shell_result",
+        command=["curl", "-fsS", "http://localhost:8080"],
+        state_changing=False,
+        exit_code=0,
+        duration_seconds=0.5,
+    )
+
+    report = analyze_trajectories([tmp_path / "val"])
+    assert report["runs"] == 1
+    assert report["intents"]["inspect"]["count"] == 1
+    assert report["intents"]["deploy"]["failed"] == 1
+    assert report["intents"]["verify"]["repeats"] == 1
+    assert report["recovery_commands"] == 1
+    assert report["repeat_guard_triggers"] == 1
+    assert report["command_errors"][0]["bucket"] == "registry_or_pull"
+    assert report["replay"]["failures"]["sh_syntax"] == 1
+    assert "Command Intent Distribution" in render_analysis(report)
+
+    test_dir = tmp_path / "test" / "holdout__t1"
+    test_dir.mkdir(parents=True)
+    with pytest.raises(ValueError, match="refusing to analyze holdout test"):
+        analyze_trajectories([test_dir])
+
+
+
+

@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -15,12 +14,15 @@ from pydantic import BaseModel, Field
 from ..deployment.agent import run_deployment_agent
 from ..deployment.components import ReflectionComponent, resolve_components
 from ..deployment.console import console
+from ..deployment.history import RunHistory
+from ..deployment.llm import LLMError
+from ..deployment.runbook import repair_runbook
 from ..deployment.serialization import load_yaml
 from ..deployment.task import DeploymentTask
 from .external import check_external_binary, parse_external_variant, run_external_agent
-from .metrics import AggregateMetrics, RunMetrics, aggregate_runs, evaluate_run
+from .metrics import AggregateMetrics, RunMetrics, _false_positive, aggregate_runs, evaluate_run
 from .reflexion import reflect_on_run
-from .replay import _run_shell, verify_checks
+from .replay import _run_shell, force_rmtree, load_run_task, replay_runbook, verify_checks
 from .report import render_aggregate, render_summary, write_evaluation
 
 
@@ -36,6 +38,7 @@ class EvalSuite(BaseModel):
     model: str = "gpt-5.6-terra"
     trials: int = Field(default=1, gt=0)
     replay: bool = True
+    replay_repairs: int = Field(default=2, ge=0)
     sandbox: bool = True
     reflexion: bool = False
     timeout: int = Field(default=600, gt=0)
@@ -66,6 +69,7 @@ def run_suite(
     execute: bool = True,
     decide=None,
     reflector=None,
+    repair=None,
 ) -> SuiteResult:
     """Execute every variant x task x trial in a suite YAML and emit paper-ready reports."""
     suite_path = suite_path.resolve()
@@ -125,7 +129,7 @@ def run_suite(
                                 reflections.append(note)
                     continue
                 if run_dir.exists():
-                    shutil.rmtree(run_dir)
+                    force_rmtree(run_dir)
                 console.notice(
                     "info",
                     (
@@ -198,15 +202,35 @@ def run_suite(
                             split=task_split,
                             task_name=task_spec.name,
                         )
+                    repair_fn = repair if repair is not None else (
+                        repair_runbook if decide is None else None
+                    )
+                    if (
+                        should_replay
+                        and metrics.runbook_replay_pass is False
+                        and suite.replay_repairs > 0
+                        and repair_fn is not None
+                    ):
+                        metrics = _repair_failed_replay(
+                            run_dir,
+                            metrics,
+                            model=active_model,
+                            max_repairs=suite.replay_repairs,
+                            setup=setup,
+                            teardown=teardown,
+                            timeout=suite.timeout,
+                            source_base=task_path.parent,
+                            repair_fn=repair_fn,
+                        )
                     write_evaluation(run_dir, metrics)
                     _report_eval_summary(task_spec.name, metrics)
                 except BaseException:
                     trial_failed = True
                     raise
                 finally:
-                    _force_rmtree(run_dir / "workspace")
-                    _force_rmtree(run_dir / ".sandbox")
-                    _force_rmtree(run_dir / ".config")
+                    force_rmtree(run_dir / "workspace")
+                    force_rmtree(run_dir / ".sandbox")
+                    force_rmtree(run_dir / ".config")
                     if teardown:
                         with console.phase(f"Cleaning up {task_spec.name}"):
                             code, err = _run_shell(
@@ -293,6 +317,93 @@ def _load_completed_run(run_dir: Path) -> RunMetrics | None:
     return RunMetrics.model_validate_json(metrics_path.read_text(encoding="utf-8"))
 
 
+def _is_infra_replay_error(error: str | None) -> bool:
+    return bool(error and error.startswith(("teardown failed:", "setup failed:")))
+
+
+def _repair_failed_replay(
+    run_dir: Path,
+    metrics: RunMetrics,
+    *,
+    model: str,
+    max_repairs: int,
+    setup: str | None,
+    teardown: str | None,
+    timeout: int,
+    source_base: Path | None,
+    repair_fn,
+) -> RunMetrics:
+    """Retry runbook repair and replay up to max_repairs times, stopping on first pass."""
+    if _is_infra_replay_error(metrics.replay_error):
+        return metrics
+    task = load_run_task(run_dir)
+    runbook_path = run_dir / "runbook.sh"
+    if task is None or not runbook_path.is_file():
+        return metrics
+
+    history = RunHistory(run_dir)
+    last_error = metrics.replay_error or f"runbook exited with code {metrics.replay_exit_code}"
+    attempts = metrics.runbook_replay_attempts or 1
+    outcome = None
+    for repair_idx in range(1, max_repairs + 1):
+        with console.phase(f"Repairing + replaying runbook ({repair_idx}/{max_repairs})"):
+            try:
+                repaired = repair_fn(
+                    run_dir,
+                    history,
+                    task,
+                    model=model,
+                    current_script=runbook_path.read_text(encoding="utf-8"),
+                    error=last_error,
+                )
+            except LLMError:
+                break
+            runbook_path.write_text(repaired, encoding="utf-8")
+            runbook_path.chmod(0o755)
+            outcome = replay_runbook(
+                run_dir,
+                task,
+                setup=setup,
+                teardown=teardown,
+                timeout=timeout,
+                source_base=source_base,
+            )
+            attempts += 1
+            if outcome.passed or _is_infra_replay_error(outcome.error):
+                break
+            last_error = outcome.error or f"runbook exited with code {outcome.exit_code}"
+
+    if outcome is None:
+        return metrics
+    usage = history.usage()
+    usage_update: dict[str, int] = {}
+    if usage.get("total_tokens", 0) >= metrics.total_tokens:
+        inp = int(usage.get("input_tokens", 0))
+        cached = int(usage.get("cached_tokens", 0))
+        usage_update = {
+            "requests": int(usage.get("requests", 0)),
+            "input_tokens": inp,
+            "cached_tokens": cached,
+            "uncached_input_tokens": max(0, inp - cached),
+            "output_tokens": int(usage.get("output_tokens", 0)),
+            "reasoning_tokens": int(usage.get("reasoning_tokens", 0)),
+            "total_tokens": int(usage.get("total_tokens", 0)),
+        }
+    return metrics.model_copy(
+        update={
+            "runbook_replay_pass": outcome.passed,
+            "runbook_replay_attempts": attempts,
+            "replay_exit_code": outcome.exit_code,
+            "replay_duration_seconds": outcome.duration_seconds,
+            "replay_error": outcome.error,
+            "false_positive": _false_positive(
+                metrics.status, metrics.check_pass, outcome.passed
+            ),
+            **usage_update,
+        }
+    )
+
+
 def _assert_clean_target(task_path: Path, task_name: str, *, cwd: Path) -> None:
     """Fail fast if task.check already passes on a supposedly clean target before the trial."""
     task = DeploymentTask.model_validate(load_yaml(task_path))
@@ -335,22 +446,6 @@ def _resolve_task_path(suite_dir: Path, task_path: Path) -> Path:
         return task_path
     candidate = (suite_dir / task_path).resolve()
     return candidate if candidate.exists() else task_path.resolve()
-
-
-def _force_rmtree(path: Path) -> None:
-    """Remove a scratch directory even if tools like Go marked files/dirs read-only."""
-    if not path.exists():
-        return
-
-    def _make_writable(func, target: str, _exc: BaseException) -> None:
-        try:
-            os.chmod(os.path.dirname(target), 0o700)
-            os.chmod(target, 0o700)
-            func(target)
-        except OSError:
-            pass
-
-    shutil.rmtree(path, onexc=_make_writable)
 
 
 def _resolve_script(explicit: str | None, task_path: Path, filename: str) -> str | None:

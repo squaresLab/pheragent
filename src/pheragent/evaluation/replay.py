@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -22,6 +23,7 @@ class CheckOutcome(BaseModel):
     failed_command: str | None = None
     exit_code: int | None = None
     duration_seconds: float = 0.0
+    error: str | None = None
 
 
 class ReplayOutcome(BaseModel):
@@ -63,6 +65,7 @@ def verify_checks(task: DeploymentTask, cwd: Path, *, timeout: int = 120) -> Che
                 failed_command=command,
                 exit_code=code,
                 duration_seconds=round(time.monotonic() - started, 2),
+                error=_err or None,
             )
     return CheckOutcome(
         passed=True,
@@ -109,29 +112,42 @@ def replay_runbook(
                 error=f"setup failed: {err or f'exit {code}'}",
             )
 
-    with tempfile.TemporaryDirectory(prefix="pheragent-replay-") as tmp_workspace:
-        workspace = Path(tmp_workspace)
+    workspace = Path(tempfile.mkdtemp(prefix="pheragent-replay-"))
+    try:
         _seed_local_sources(run_dir, workspace, source_base=source_base)
         env = {**os.environ, "RUNBOOK_WORKSPACE": str(workspace), "RUNBOOK_AUTO_APPROVE": "1"}
         code, err = _run_shell(
             f"sh {shlex.quote(str(runbook))}", cwd=workspace, env=env, timeout=timeout
         )
         if code != 0:
+            diag = _replay_diagnostics(task, runbook.read_text(encoding="utf-8", errors="replace"))
+            base_err = err or f"runbook exited with code {code}"
             return ReplayOutcome(
                 passed=False,
                 exit_code=code,
                 duration_seconds=round(time.monotonic() - started, 2),
-                error=err or f"runbook exited with code {code}",
+                error=f"{base_err}\n{diag}".strip() if diag else base_err,
             )
         check = verify_checks(task, workspace, timeout=timeout) if task else None
         passed = check.passed is not False if check else True
+        error = None
+        if not passed and check is not None:
+            parts = [f"post-replay check failed: {check.failed_command}"]
+            if check.error:
+                parts.append(check.error)
+            diag = _replay_diagnostics(task, runbook.read_text(encoding="utf-8", errors="replace"))
+            if diag:
+                parts.append(diag)
+            error = "\n".join(parts)
         return ReplayOutcome(
             passed=passed,
             exit_code=0 if passed else (check.exit_code or 1 if check else 1),
             duration_seconds=round(time.monotonic() - started, 2),
             check=check,
-            error=None if passed else f"post-replay check failed: {check.failed_command}",
+            error=error,
         )
+    finally:
+        force_rmtree(workspace)
 
 
 def _seed_local_sources(
@@ -164,6 +180,83 @@ def _seed_local_sources(
             shutil.copy2(location, destination)
 
 
+def force_rmtree(path: Path) -> None:
+    """Remove a directory completely, including read-only or container root-owned files."""
+    if not path.exists():
+        return
+
+    def _make_writable(func, target: str, _exc: BaseException) -> None:
+        try:
+            os.chmod(os.path.dirname(target), 0o700)
+            os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onexc=_make_writable)
+    if not path.exists():
+        return
+    # Container bind mounts (e.g. Fineract logs) can leave root-owned subdirs that a non-root
+    # host user cannot unlink. Mount ONLY `path` itself so blast radius is strictly bounded.
+    resolved = path.resolve()
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{resolved}:/target",
+                "alpine:latest",
+                "sh",
+                "-c",
+                "rm -rf /target/* /target/.[!.]* /target/..?*",
+            ],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    shutil.rmtree(path, onexc=_make_writable)
+    if path.exists():
+        stale = path.parent / f".stale-{path.name}-{int(time.time() * 1000)}"
+        with contextlib.suppress(OSError):
+            path.rename(stale)
+
+
+def _replay_diagnostics(task: DeploymentTask | None, runbook_text: str) -> str:
+    """Capture a compact read-only snapshot of target state when replay fails."""
+    sections: list[str] = []
+    if task is not None and task.environment.type == "kubernetes":
+        cmd = ["kubectl"]
+        if task.environment.context:
+            cmd.extend(["--context", task.environment.context])
+        cmd.extend(["get", "pods", "-A", "--no-headers"])
+        out = _quick_capture(cmd)
+        if out:
+            rows = [
+                line
+                for line in out.splitlines()
+                if not line.startswith(("kube-system ", "local-path-storage "))
+            ]
+            if rows:
+                sections.append("k8s_pods:\n" + "\n".join(rows[:20]))
+    if "docker" in runbook_text:
+        out = _quick_capture(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"])
+        if out:
+            sections.append("docker_ps:\n" + "\n".join(out.splitlines()[:20]))
+    return "\n".join(sections)[:1000]
+
+
+def _quick_capture(argv: list[str]) -> str:
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        completed = subprocess.run(
+            argv, capture_output=True, text=True, timeout=10, check=False
+        )
+        if completed.returncode == 0:
+            return completed.stdout.strip()
+    return ""
+
+
 def _run_shell(
     command: str, *, cwd: Path, env: os._Environ[str] | dict[str, str], timeout: int
 ) -> tuple[int, str]:
@@ -179,5 +272,10 @@ def _run_shell(
         )
     except subprocess.TimeoutExpired:
         return 124, f"timed out after {timeout}s"
-    stderr = (completed.stderr or completed.stdout or "").strip()
-    return completed.returncode, stderr[-400:]
+    stdout = (completed.stdout or "").strip()
+    stderr = (completed.stderr or "").strip()
+    if stdout and stderr:
+        output = f"stdout:\n{stdout[-800:]}\nstderr:\n{stderr[-1500:]}"
+    else:
+        output = (stderr or stdout)[-1500:]
+    return completed.returncode, output

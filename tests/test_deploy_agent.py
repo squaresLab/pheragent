@@ -1416,7 +1416,7 @@ def test_system_prompt_and_compact_schema_stay_under_1k_tokens(tmp_path: Path) -
 
 
 def test_force_rmtree_removes_readonly_nested_directories(tmp_path: Path) -> None:
-    from pheragent.evaluation.runner import _force_rmtree
+    from pheragent.evaluation.replay import force_rmtree as _force_rmtree
 
     nested = tmp_path / ".sandbox" / "go" / "pkg" / "mod"
     nested.mkdir(parents=True)

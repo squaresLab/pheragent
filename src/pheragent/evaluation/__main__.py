@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from .analyze import analyze_trajectories, render_analysis
 from .episodes import sync_episodes
 from .insights import extract_insights
 from .metrics import aggregate_runs, compare_runs, evaluate_run
@@ -25,6 +26,8 @@ def main(argv: list[str] | None = None) -> int:
         return _insights_cli(raw[1:])
     if raw and raw[0] == "view":
         return _view_cli(raw[1:])
+    if raw and raw[0] == "analyze":
+        return _analyze_cli(raw[1:])
 
     parser = argparse.ArgumentParser(
         prog="python -m pheragent.evaluation",
@@ -236,6 +239,22 @@ def _view_cli(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     target, count = build_viewer(args.path, args.output)
     print(f"wrote viewer for {count} run(s): {target}")
+    return 0
+
+
+def _analyze_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m pheragent.evaluation analyze",
+        description="Analyze command intents, repeats, and failures across train/val runs.",
+    )
+    parser.add_argument("paths", nargs="+", type=Path, help="Suite or run directories (non-test).")
+    parser.add_argument("--json", action="store_true", help="Print raw JSON analysis to stdout.")
+    args = parser.parse_args(argv)
+    report = analyze_trajectories(args.paths)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(render_analysis(report), end="")
     return 0
 
 

@@ -1,0 +1,19 @@
+name: test-replay-verify
+model: gpt-5.6-terra
+trials: 1
+replay: true
+replay_repairs: 2
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  - name: gitea-compose
+    task: src/pheragent/evaluation/tasks/test/gitea-compose/task.yaml
+  - name: nocodb-compose
+    task: src/pheragent/evaluation/tasks/test/nocodb-compose/task.yaml
+  - name: mifos-fineract-compose
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-compose/task.yaml
+  - name: online-boutique-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-helm/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]
