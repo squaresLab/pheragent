@@ -15,8 +15,6 @@ sources:
   repositories:
     - location: https://github.com/egovernments/health-campaign-devops.git
     - location: https://github.com/egovernments/DIGIT-DevOps.git
-  documentation:
-    - location: https://docs.digit.org/health/
 environment:
   type: kubernetes
   context: digit-hcm
