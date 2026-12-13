@@ -1,0 +1,44 @@
+name: train-v0.3-lean
+model: gpt-5.6-terra
+trials: 1
+replay: true
+replay_repairs: 2
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  # Docker & Native (4)
+  - name: podinfo-docker
+    task: src/pheragent/evaluation/tasks/train/podinfo-docker/task.yaml
+  - name: uptime-kuma-docker
+    task: src/pheragent/evaluation/tasks/train/uptime-kuma-docker/task.yaml
+  - name: uptime-kuma-native
+    task: src/pheragent/evaluation/tasks/train/uptime-kuma-native/task.yaml
+  - name: caddy-native
+    task: src/pheragent/evaluation/tasks/train/caddy-native/task.yaml
+  # Docker Compose (7)
+  - name: umami
+    task: src/pheragent/evaluation/tasks/train/umami/task.yaml
+  - name: farmos-compose
+    task: src/pheragent/evaluation/tasks/train/farmos-compose/task.yaml
+  - name: moodle-compose
+    task: src/pheragent/evaluation/tasks/train/moodle-compose/task.yaml
+  - name: decidim-compose
+    task: src/pheragent/evaluation/tasks/train/decidim-compose/task.yaml
+  - name: paperless-ngx-compose
+    task: src/pheragent/evaluation/tasks/train/paperless-ngx-compose/task.yaml
+  - name: openspp-compose
+    task: src/pheragent/evaluation/tasks/train/openspp-compose/task.yaml
+  - name: openmrs-compose
+    task: src/pheragent/evaluation/tasks/train/openmrs-compose/task.yaml
+  # Kubernetes (kind-eval, 4)
+  - name: podinfo-k8s-helm
+    task: src/pheragent/evaluation/tasks/train/podinfo-k8s-helm/task.yaml
+  - name: podinfo-k8s-kustomize
+    task: src/pheragent/evaluation/tasks/train/podinfo-k8s-kustomize/task.yaml
+  - name: argocd-k8s
+    task: src/pheragent/evaluation/tasks/train/argocd-k8s/task.yaml
+  - name: argocd-k8s-helm
+    task: src/pheragent/evaluation/tasks/train/argocd-k8s-helm/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]

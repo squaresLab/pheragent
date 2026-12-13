@@ -148,6 +148,8 @@ def test_build_viewer_escapes_script_tags_and_cli_runs(tmp_path: Path, capsys) -
     assert "__PHERAGENT_RUNS_JSON__" not in html
     assert "</script><script>" not in html
     assert "<\\/script>" in html
+    assert 'class="suite-section"' in html
+    assert 'id="toggleAllSuites"' in html
 
     rc = eval_main(["view", str(tmp_path), "--output", str(tmp_path / "cli.html")])
     assert rc == 0

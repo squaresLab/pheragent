@@ -1,0 +1,35 @@
+task:
+  objective: >-
+    Deploy DIGIT Health Campaign Management (HCM) on DIGIT Core onto the
+    provided AWS Kubernetes cluster (context digit-hcm) using the
+    repository-supported deployment route. Base AWS and Kubernetes
+    infrastructure (cluster, storage class, ingress) is already provided; do not
+    provision new cloud infrastructure or switch Kubernetes contexts. Verify
+    that the deployed DIGIT Core and HCM workloads reach Available state.
+  check:
+    - 'kubectl --context digit-hcm -n egov get deployments -o name | grep -qi "egov-user"'
+    - 'kubectl --context digit-hcm -n egov get deployments -o name | grep -qi "mdms"'
+    - 'kubectl --context digit-hcm -n egov get deployments -o name | grep -qiE "health|hcm|household|individual|project"'
+    - 'kubectl --context digit-hcm -n egov wait --for=condition=Available deployment --all --timeout=300s'
+sources:
+  repositories:
+    - location: https://github.com/egovernments/health-campaign-devops.git
+    - location: https://github.com/egovernments/DIGIT-DevOps.git
+  documentation:
+    - location: https://docs.digit.org/health/
+environment:
+  type: kubernetes
+  context: digit-hcm
+constraints:
+  allow_new_infrastructure: false
+  allow_destructive_actions: false
+  allowed_namespaces:
+    - egov
+    - backbone
+    - kafka-cluster
+    - es-cluster
+    - zookeeper-cluster
+    - playground
+budgets:
+  max_cycles: 120
+  max_runtime_minutes: 150

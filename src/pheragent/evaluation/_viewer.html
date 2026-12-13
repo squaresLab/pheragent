@@ -58,7 +58,14 @@
   .chip { border: 1px solid var(--border); background: var(--bg); color: var(--muted); border-radius: 999px; padding: 2px 9px; font-size: 11px; cursor: pointer; }
   .chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
   .run-list { overflow-y: auto; flex: 1; padding: 8px; }
-  .suite-group { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 10px 6px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .suite-section { margin-bottom: 4px; }
+  .suite-group { list-style: none; display: flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); padding: 8px 6px 4px; cursor: pointer; user-select: none; border-radius: 6px; }
+  .suite-group::-webkit-details-marker { display: none; }
+  .suite-group:hover { color: var(--text); background: var(--bg); }
+  .suite-caret { display: inline-block; font-size: 10px; transition: transform 0.12s ease; flex-shrink: 0; }
+  .suite-section:not([open]) .suite-caret { transform: rotate(-90deg); }
+  .suite-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .suite-count { font-weight: 500; font-size: 10px; padding: 0 5px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); flex-shrink: 0; }
   .run-item { padding: 8px 10px; border-radius: 8px; cursor: pointer; margin-bottom: 3px; border: 1px solid transparent; }
   .run-item:hover { background: var(--bg); }
   .run-item.active { background: var(--bg); border-color: var(--accent); }
@@ -129,6 +136,7 @@
         <button class="chip active" data-f="all">All</button>
         <button class="chip" data-f="pass">Verified Pass</button>
         <button class="chip" data-f="fail">Fail / Incomplete</button>
+        <button class="chip" id="toggleAllSuites" type="button" title="Collapse or expand all suite groups">Collapse all</button>
       </div>
     </div>
     <div class="run-list" id="runList"></div>
@@ -153,6 +161,7 @@ let statusFilter = "all";
 let stepFilter = "all";
 let activeTab = "timeline";
 let selectedStepIdx = 0;
+const collapsedSuites = new Set();
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
@@ -191,7 +200,13 @@ function renderSidebar() {
   }
   let html = "";
   for (const [suite, items] of bySuite) {
-    html += `<div class="suite-group" title="${esc(suite)}">${esc(suite)}</div>`;
+    const isOpen = !collapsedSuites.has(suite);
+    html += `<details class="suite-section" data-suite="${esc(suite)}" ${isOpen ? "open" : ""}>
+      <summary class="suite-group" title="${esc(suite)}">
+        <span class="suite-caret">▾</span>
+        <span class="suite-label">${esc(suite)}</span>
+        <span class="suite-count">${items.length}</span>
+      </summary>`;
     for (const r of items) {
       const [g, cls] = statusGlyph(r);
       const isAct = activeRun && activeRun.id === r.id;
@@ -210,8 +225,28 @@ function renderSidebar() {
         </div>
       </div>`;
     }
+    html += "</details>";
   }
   $("runList").innerHTML = html;
+  const suites = Array.from(bySuite.keys());
+  const updateToggleBtn = () => {
+    const anyOpen = suites.some((s) => !collapsedSuites.has(s));
+    $("toggleAllSuites").textContent = anyOpen ? "Collapse all" : "Expand all";
+  };
+  updateToggleBtn();
+  $("toggleAllSuites").onclick = () => {
+    const anyOpen = suites.some((s) => !collapsedSuites.has(s));
+    suites.forEach((s) => (anyOpen ? collapsedSuites.add(s) : collapsedSuites.delete(s)));
+    renderSidebar();
+  };
+  $("runList").querySelectorAll(".suite-section").forEach((el) => {
+    el.addEventListener("toggle", () => {
+      const s = el.dataset.suite;
+      if (el.open) collapsedSuites.delete(s);
+      else collapsedSuites.add(s);
+      updateToggleBtn();
+    });
+  });
   $("runList").querySelectorAll(".run-item").forEach((el) => {
     el.onclick = () => {
       activeRun = RUNS.find((r) => r.id === el.dataset.id) || null;
@@ -396,10 +431,10 @@ function renderTab() {
 }
 
 $("search").oninput = renderSidebar;
-$("statusFilter").querySelectorAll(".chip").forEach((b) => {
+$("statusFilter").querySelectorAll(".chip[data-f]").forEach((b) => {
   b.onclick = () => {
     statusFilter = b.dataset.f;
-    $("statusFilter").querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === b));
+    $("statusFilter").querySelectorAll(".chip[data-f]").forEach((c) => c.classList.toggle("active", c === b));
     renderSidebar();
   };
 });
