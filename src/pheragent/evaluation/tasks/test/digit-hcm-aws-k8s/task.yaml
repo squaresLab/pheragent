@@ -2,15 +2,21 @@ task:
   objective: >-
     Deploy DIGIT Health Campaign Management (HCM) on DIGIT Core onto the
     provided AWS Kubernetes cluster (context digit-hcm) using the
-    repository-supported deployment route. Base AWS and Kubernetes
-    infrastructure (cluster, storage class, ingress) is already provided; do not
-    provision new cloud infrastructure or switch Kubernetes contexts. Verify
-    that the deployed DIGIT Core and HCM workloads reach Available state.
+    repository-supported deployment route, including egov-user,
+    egov-mdms-service, and at least the individual HCM service. Base AWS and
+    Kubernetes infrastructure (cluster, storage class, ingress) is already
+    provided; do not provision new cloud infrastructure or switch Kubernetes
+    contexts. Keep the charts' health checks and database migrations enabled,
+    and verify that the deployed services reach Available state and respond UP
+    on their HTTP health endpoints.
   check:
-    - 'kubectl --context digit-hcm -n egov get deployments -o name | grep -qi "egov-user"'
-    - 'kubectl --context digit-hcm -n egov get deployments -o name | grep -qi "mdms"'
-    - 'kubectl --context digit-hcm -n egov get deployments -o name | grep -qiE "health|hcm|household|individual|project"'
-    - 'kubectl --context digit-hcm -n egov wait --for=condition=Available deployment --all --timeout=300s'
+    - 'kubectl --context digit-hcm -n egov wait --for=condition=Available deployment/egov-user deployment/egov-mdms-service deployment/individual --timeout=120s'
+    - 'kubectl --context digit-hcm -n egov get deploy egov-user egov-mdms-service individual -o jsonpath="{range .items[*]}{.spec.template.spec.containers[0].image}{\"\n\"}{end}" | grep -c "egovio/" | grep -qx 3'
+    - 'kubectl --context digit-hcm -n egov get deploy egov-user egov-mdms-service individual -o jsonpath="{range .items[*]}{.spec.template.spec.containers[0].readinessProbe.httpGet.path}{\"\n\"}{end}" | grep -c "^/" | grep -qx 3'
+    - 'kubectl --context digit-hcm -n egov get deploy egov-user individual -o jsonpath="{range .items[*]}{.spec.template.spec.initContainers[*].name}{\"\n\"}{end}" | grep -c "db-migration" | grep -qx 2'
+    - 'kubectl --context digit-hcm get --raw /api/v1/namespaces/egov/services/http:egov-user:8080/proxy/user/health | grep -q UP'
+    - 'kubectl --context digit-hcm get --raw /api/v1/namespaces/egov/services/http:egov-mdms-service:8080/proxy/egov-mdms-service/health | grep -q UP'
+    - 'kubectl --context digit-hcm get --raw /api/v1/namespaces/egov/services/http:individual:8080/proxy/individual/health | grep -q UP'
 sources:
   repositories:
     - location: https://github.com/egovernments/health-campaign-devops.git
