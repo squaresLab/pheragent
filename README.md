@@ -2,70 +2,96 @@
 
 HerAgent has two workflows:
 
-- `pheragent deploy` uses a small observe, decide, act loop to deploy
-  and verify a source-defined system.
+- `pheragent init` and `pheragent deploy` draft a verified task specification,
+  deploy a source-defined system onto live infrastructure (Docker, Docker
+  Compose, Kubernetes/Helm, or native Linux/macOS), and compile the verified
+  steps into a reusable, LLM-free handover bundle (`runbook.sh`,
+  `config.env.example`, and `HANDOVER.md`).
 - `pheragent plan`, `build`, and `build-projects` are the original Docker
   environment-setup workflow.
 
 ## Requirements
 
-- `uv` and Python 3.14 or newer
-- An OpenAI-compatible API key for progressive deployment
-- The target tools needed by the system, such as `kubectl` and Helm
+- `uv` and Python 3.12 or newer (macOS or Linux)
+- An OpenAI-compatible API key (`OPENAI_API_KEY` in `.env` or environment)
+- The target tools needed by the system, such as `docker`, `kubectl`, and `helm`
+- Optional on Linux: `bwrap` (bubblewrap) for per-run command sandboxing (disabled automatically on macOS)
 
-Install and test:
+### Install for operators (macOS or Linux)
 
 ```bash
-uv sync --locked
+uv tool install --python 3.12 git+https://github.com/squaresLab/pheragent.git@staging
+```
+
+### Install for local development
+
+```bash
+uv sync --python 3.12
 uv run pytest -q
 uv run ruff check .
 ```
 
 ## Progressive deployment
 
-A task file names the goal, source repositories, target environment, safety
-limits, and runtime and request budgets. The agent inspects the sources and
-target, writes a short, revisable plan, then chooses one useful deployment step
-at a time. The task does not need to list components.
+### 1. Draft and review a task file (`pheragent init`)
+
+Start from any Git repository URL or local directory. `pheragent init` inspects
+a bounded read-only snapshot of the repository (tree, `README`, Compose/Helm
+files), drafts a `task.yaml`, and runs an independent critic pass to audit
+safety constraints and acceptance checks (rejecting weak checks such as bare
+`curl -o /dev/null` or Kubernetes `Available`-only checks without live health
+verification, and checking POSIX `sh -n` syntax):
 
 ```bash
-uv run pheragent deploy path/to/task.yaml \
-  --model gpt-5.6-terra \
-  --output .pheragent/agent-runs/trial
+pheragent init
 ```
 
-Without `--execute`, HerAgent runs read-only checks and previews changes. Add
-`--execute` to run changes.
-Ordinary commands run directly. The harness asks for terminal approval when a
-command can cross a destructive, host, cloud, target, namespace, or secret
-boundary:
+For Kubernetes targets, `pheragent init` detects available contexts from
+`kubectl config get-contexts -o name`. Review the critic findings and the
+proposed `task.yaml`, then choose `[s]ave`, `[e]dit` in `$EDITOR`, `[r]evise`
+with feedback, or `[q]uit`. You can also pass flags directly (`--repo`,
+`--target`, `--context`, `--namespace`, `--objective`, `--output`, `--yes`).
+
+### 2. Deploy progressively (`pheragent deploy`)
+
+Without `--execute`, HerAgent runs read-only checks and previews mutations. Add
+`--execute` to run the deployment:
 
 ```bash
-uv run pheragent deploy path/to/task.yaml \
+pheragent deploy task.yaml \
   --model gpt-5.6-terra \
   --output .pheragent/agent-runs/live-trial \
   --execute
 ```
 
-For a Kubernetes task, set an explicit `environment.context` and, if needed,
-`environment.kubeconfig` in the task. HerAgent will not choose another
-cluster. A generic MOSIP task using the current deployment repository is
-[agent.yaml](configs/deployment/mosip/agent.yaml).
+Key runtime flags and controls:
 
-Each run writes `task.json`, `sources.json`, `events.jsonl`, `plan.md`,
-`final-report.json`, and `runbook.sh`. The model edits `plan.md` with shell
-commands. The plan is passed to the model on each decision and rebuilt from
-those edits in the append-only event log on resume.
-The log also records model requests, responses, approval decisions, and command
-starts and results. Command output is streamed and saved under
-`actions/`. Repository commands run from isolated source directories under
-`workspace/`, using Git worktrees when available. Acquired snapshots remain
-unchanged. `events.jsonl` is the
-source of truth for resume, reports, and the replay runbook. A failed command
-becomes feedback for the next turn. When human input is missing, the run writes
-`human-request.yaml`. Add an
-environment or file reference to the task, then continue the same output directory
-with `--resume`. Secrets are referenced rather than stored in the task:
+- `--step`: pauses before each state-changing shell turn (read-only inspection
+  runs automatically) so you can `[y]` run, `[s]` skip, `[m]` send 1-line
+  guidance to the agent, or `[q]` pause and save for `--resume`.
+- `Ctrl+C` pause-and-steer: pressing `Ctrl+C` during an interactive run
+  cleanly stops any active child command and lets you `[c]` continue, `[m]`
+  guide the agent, or `[q]` save state as `PAUSED` and resume later with
+  `--resume`.
+- `--sandbox` / `--no-sandbox`: isolates shell commands with `bwrap` and a
+  per-run `/tmp` bind mount. Defaults to enabled on Linux when `bwrap` is
+  present, and disabled on macOS.
+- `--non-interactive`: runs autonomously by applying declared input defaults
+  without prompting on stdin (also enabled via `PHERAGENT_NON_INTERACTIVE=1`
+  and used automatically by benchmark suites).
+- `--resume`: continues an existing run directory from `events.jsonl`.
+- High-risk boundary approval: ordinary commands run directly; commands that
+  cross destructive, host, cloud, context, namespace, or secret boundaries ask
+  for explicit terminal approval (`approve/N`).
+
+When running interactively with a human operator, the agent can request
+external values (such as a domain name, TLS mode, database choice, certificate
+file, or secret) using sequential typed prompts (`text`, `choice`, `confirm`,
+`file`, `secret`) with sensible defaults. Secrets are read with hidden input,
+never written inline to `task.json` or LLM context, and passed only to the
+declared deployment environment. If a required input without a default is
+missing, the run writes `human-request.yaml` and pauses for `--resume`. You can
+also pre-declare inputs in `task.yaml`:
 
 ```yaml
 inputs:
@@ -76,47 +102,82 @@ inputs:
     sensitive: true
 ```
 
-The model records each discovered outcome as deployed or not deployed. A deployed
-record must cite successful command events that changed and verified it. Completion
-still depends on what the agent discovered, so the final report preserves all
-not-deployed reasons for human review.
+For Kubernetes tasks, set an explicit `environment.context` (and optionally
+`environment.kubeconfig` and `constraints.allowed_namespaces`). HerAgent will
+not switch to another cluster.
 
-`runbook.sh` replays only cited successful changes and checks. Its prerequisites
-name required inputs and pinned sources. You can optionally add a final acceptance
-check to the task:
+### 3. Acceptance checks (`task.check`)
+
+Define independent black-box verification checks as POSIX `sh` commands in
+`task.yaml`:
 
 ```yaml
 task:
-  objective: Deploy the application
-  check: ["curl", "-fsS", "http://localhost:8080/health"]
+  objective: Deploy the application and verify its health endpoint responds UP
+  check:
+    - 'curl -fsS --retry 15 --retry-delay 2 http://localhost:8080/health | grep -q UP'
 ```
 
-The runbook executes the deployment and verification steps for each recorded
-component, followed by the optional final acceptance check. Review and replay
-it against a clean target before treating it as a reusable deployment recipe. Sensitive inputs are referenced rather than embedded;
-the original run path is not used. Review the script before
-sharing it because command output and source edits can contain unrecognized secrets.
+The legacy single-argv compatibility form (for example,
+`check: ["curl", "-fsS", "http://localhost:8080/health"]`) is also accepted and
+normalized automatically by `TaskGoal`.
+
+### 4. Handover bundle and zero-LLM replay
+
+Each run records `task.json`, `sources.json`, `events.jsonl`, `actions/`,
+`workspace.diff`, and `final-report.json`. On verified success, HerAgent
+continues the same KV-cached agent session to generate a human-readable
+handover bundle in the run directory:
+
+- `runbook.sh`: a standalone POSIX `sh` deployment script with numbered phases,
+  `# WHY:` comments on non-obvious fixes/overrides, macOS/Linux-portable edits,
+  parameterized `KUBE_CONTEXT`, pinned Git checkouts, and an idempotent
+  `ensure_secret VAR` helper that persists generated secrets once under
+  `$WORKSPACE/.secrets.env` (`chmod 600`) without overwriting existing database
+  passwords on re-run.
+- `config.env.example`: parameterized non-secret knobs (`KUBE_CONTEXT`,
+  `DOMAIN`, `SSL_TYPE`, resource sizing, etc.) with safe defaults.
+- `HANDOVER.md`: a 1-page operator summary covering deployed services, pinned
+  images/commits, deviations applied, safe secret retrieval commands, and day-2
+  operations (including a clean-target replay receipt when evaluated).
+
+To inspect past runs or redeploy on another environment without an LLM:
+
+```bash
+pheragent runs
+cp .pheragent/agent-runs/live-trial/config.env.example staging.env
+# edit staging.env (e.g., KUBE_CONTEXT or DOMAIN)
+pheragent replay .pheragent/agent-runs/live-trial staging.env
+# or run the compiled script directly with no pheragent installed:
+sh .pheragent/agent-runs/live-trial/runbook.sh staging.env
+```
+
+Review `runbook.sh`, `config.env.example`, and `workspace.diff` before sharing
+or promoting to production.
 
 ### Optional traces
 
 OpenTelemetry traces are disabled unless an endpoint or Laminar project key is set:
 
 ```bash
-uv sync --locked --extra observability
+uv sync --python 3.12 --extra observability
 export LMNR_PROJECT_API_KEY="..."       # sends OTLP/HTTP traces to Laminar Cloud
 export PHERAGENT_TRACE_CONTENT=1         # opt in to redacted prompts and tool results
 ```
 
 Use any OTLP/HTTP backend instead by setting `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` and,
 when required, `OTEL_EXPORTER_OTLP_HEADERS`. Each deployment is one trace containing LLM,
-decision, memory, and command events. Without `PHERAGENT_TRACE_CONTENT=1`, trace payloads
+decision, and command events. Without `PHERAGENT_TRACE_CONTENT=1`, trace payloads
 are omitted while names, status, token counts, and concise decision metadata remain.
 
-Deployment code is organized by responsibility: `deployment/agent.py` owns
-the decision loop, `task.py` the task and decision shapes, `sources.py`
-source acquisition and workspaces, `runtime.py` command execution and safety,
-and `history.py` the append-only record. The previous full-plan implementation is
-preserved on the `archive/full-plan-before-progressive-20260929` Git branch.
+Deployment code is organized by responsibility: `deployment/init_task.py` owns
+`pheragent init` (drafter + critic), `deployment/agent.py` the decision loop,
+`task.py` the task and decision schemas, `interaction.py` typed operator
+prompts, `sources.py` source acquisition and workspaces, `sandbox.py` and
+`runtime.py` command isolation and safety, `history.py` the append-only event
+log and deterministic runbook envelope, and `runbook.py` KV-cached runbook
+synthesis, repair, and handover generation. Evaluation suites, replay
+verification, and trajectory metrics live under `src/pheragent/evaluation/`.
 
 ## Configuration
 
@@ -398,14 +459,14 @@ uv run python scripts/run_setupbench.py \
 
 ## Branch Guide
 
-Use `feat/mosip-deployment-mvp` for the current HerAgent-Deploy product and research implementation:
+Use `staging` for the current HerAgent-Deploy product and evaluation implementation:
 
 ```bash
 git fetch origin
-git switch feat/mosip-deployment-mvp
-uv sync
+git switch staging
+uv sync --python 3.12
+uv run pheragent init --help
 uv run pheragent deploy --help
-uv run pheragent research --help
 ```
 
 Use `main` for the integrated environment-builder implementation:

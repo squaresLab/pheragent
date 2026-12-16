@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from .components import HarnessComponent, TurnContext, build_instructions, default_components
@@ -22,7 +23,7 @@ from .interaction import (
 from .llm import LLMClient, LLMError, check_credentials
 from .redaction import redact_secrets
 from .runbook import generate_handover, synthesize_runbook
-from .runtime import execute_command
+from .runtime import execute_command, is_state_changing
 from .sandbox import Sandbox
 from .serialization import load_yaml, write_json, write_yaml
 from .sources import DeploymentSources
@@ -276,6 +277,100 @@ def _execute_shell_turn(
     return latest_feedback
 
 
+StepHandler = Callable[[Decision, list[list[str]]], tuple[str, str]]
+InterruptHandler = Callable[[], tuple[str, str]]
+
+
+def _prompt_step_action(decision: Decision, commands: list[list[str]]) -> tuple[str, str]:
+    """Ask the operator whether to run, skip, steer, or pause a state-changing shell turn."""
+    print(file=sys.stderr)
+    reason = redact_secrets(decision.reason)
+    if reason:
+        print(f"Proposed write turn: {reason}", file=sys.stderr)
+    if decision.working_directory:
+        print(f"  cwd: {decision.working_directory}", file=sys.stderr)
+    for cmd in commands:
+        tag = "[write]" if is_state_changing(cmd) else "[read]"
+        print(f"  {tag} $ {redact_secrets(shlex.join(cmd))}", file=sys.stderr)
+    while True:
+        try:
+            choice = (
+                input("Action [y] run / [s] skip / [m] message agent / [q] pause & save [y]: ")
+                .strip()
+                .lower()
+            )
+        except (EOFError, KeyboardInterrupt):
+            return ("pause", "")
+        if choice in {"", "y", "yes", "run"}:
+            return ("run", "")
+        if choice in {"s", "skip"}:
+            return ("skip", "")
+        if choice in {"q", "quit", "pause"}:
+            return ("pause", "")
+        if choice in {"m", "msg", "message"}:
+            try:
+                note = input("Guidance for agent: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return ("pause", "")
+            if note:
+                return ("message", note)
+            print("  (empty guidance; pick an action again)", file=sys.stderr)
+            continue
+        print("  Enter y, s, m, or q.", file=sys.stderr)
+
+
+def _prompt_interrupt_action() -> tuple[str, str]:
+    """Ask the operator how to handle Ctrl+C between or during turns."""
+    print("\nPaused by Ctrl+C.", file=sys.stderr)
+    while True:
+        try:
+            choice = (
+                input("Action [c] continue / [m] guide agent / [q] save & exit (--resume) [q]: ")
+                .strip()
+                .lower()
+            )
+        except (EOFError, KeyboardInterrupt):
+            return ("pause", "")
+        if choice in {"", "q", "quit", "pause"}:
+            return ("pause", "")
+        if choice in {"c", "continue"}:
+            return ("continue", "")
+        if choice in {"m", "msg", "message"}:
+            try:
+                note = input("Guidance for agent: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return ("pause", "")
+            if note:
+                return ("message", note)
+            print("  (empty guidance; pick an action again)", file=sys.stderr)
+            continue
+        print("  Enter c, m, or q.", file=sys.stderr)
+
+
+def _record_operator_shell_outcome(
+    history: RunHistory,
+    *,
+    iteration: int,
+    decision: Decision,
+    commands: list[list[str]],
+    status: str,
+    reason: str,
+) -> dict:
+    """Append one synthetic shell_result when the operator skips, steers, or pauses a turn."""
+    first_cmd = commands[0] if commands else decision.command
+    result = {"status": status, "reason": reason, "command": first_cmd}
+    event = history.append(
+        "shell_result",
+        iteration=iteration,
+        command=first_cmd,
+        working_directory=decision.working_directory,
+        state_changing=any(is_state_changing(cmd) for cmd in commands),
+        exit_code=None,
+        result=result,
+    )
+    return {**result, "event_sequence": event["sequence"]}
+
+
 def run_deployment_agent(
     task_path: Path,
     output: Path,
@@ -289,6 +384,9 @@ def run_deployment_agent(
     interactive: bool = True,
     input_provider: InputProvider | None = None,
     write_handover: bool = True,
+    step: bool = False,
+    step_handler: StepHandler | None = None,
+    interrupt_handler: InterruptHandler | None = None,
 ) -> dict:
     started = time.monotonic()
     task_path = task_path.resolve()
@@ -370,171 +468,278 @@ def run_deployment_agent(
         if remaining_seconds <= 0:
             reason = "runtime budget exhausted"
             break
-        task_context = {
-            "objective": task.task.objective,
-            "target": task.environment.model_dump(exclude={"kubeconfig"}),
-            "constraints": task.constraints.model_dump(),
-            "available_inputs": initial_inputs,
-            "sources": list(sources.sources),
-            "workspace": str(output / "workspace"),
-            **({"check": task.task.check} if task.task.check else {}),
-        }
-        requests_left = task.budgets.max_cycles - iteration + 1
-        ctx = TurnContext(
-            output=output,
-            history=history,
-            iteration=iteration,
-            requests_left=requests_left,
-            remaining_seconds=remaining_seconds,
-        )
-        payload: dict = {"task": task_context}
-        for component in active_components:
-            component.before_turn(ctx, payload)
-
-        history.append(
-            "model_request",
-            iteration=iteration,
-            model=model,
-            instructions=instructions,
-            payload=payload,
-        )
+        decision: Decision | None = None
+        turn_recorded = False
         try:
-            with console.phase(f"Thinking ({model} · {iteration}/{task.budgets.max_cycles})"):
-                decision, call_usage = _request_decision(
-                    client,
-                    history,
-                    instructions=instructions,
-                    task_context=task_context,
-                    payload=payload,
-                    max_cycles=task.budgets.max_cycles,
-                    iteration=iteration,
-                    decide=decide,
-                )
-        except Exception as exc:
-            history.append(
-                "model_error",
+            task_context = {
+                "objective": task.task.objective,
+                "target": task.environment.model_dump(exclude={"kubeconfig"}),
+                "constraints": task.constraints.model_dump(),
+                "available_inputs": initial_inputs,
+                "sources": list(sources.sources),
+                "workspace": str(output / "workspace"),
+                **({"check": task.task.check} if task.task.check else {}),
+            }
+            requests_left = task.budgets.max_cycles - iteration + 1
+            ctx = TurnContext(
+                output=output,
+                history=history,
                 iteration=iteration,
-                reason=str(exc),
-                response=getattr(exc, "response", ""),
-                usage=exc.usage if isinstance(exc, LLMError) else {},
+                requests_left=requests_left,
+                remaining_seconds=remaining_seconds,
             )
-            console.step(
-                iteration,
-                task.budgets.max_cycles,
-                "error",
-                redact_secrets(str(exc)),
-                ok=False,
+            payload: dict = {"task": task_context}
+            for component in active_components:
+                component.before_turn(ctx, payload)
+
+            history.append(
+                "model_request",
+                iteration=iteration,
+                model=model,
+                instructions=instructions,
+                payload=payload,
             )
-            status, reason = "FAILED", f"decision failed: {exc}"
-            break
-        history.append(
-            "decision",
-            iteration=iteration,
-            value=decision.model_dump(),
-            usage=call_usage,
-        )
-        if decision.action == "finish":
-            deployed = bool(decision.deployed)
-            if deployed and not _successful_shell_events(history, decision.verification_events):
-                latest_feedback = {
-                    "status": "finish_rejected",
-                    "reason": "finish with deployed=true requires successful verification_events",
+            try:
+                with console.phase(f"Thinking ({model} · {iteration}/{task.budgets.max_cycles})"):
+                    decision, call_usage = _request_decision(
+                        client,
+                        history,
+                        instructions=instructions,
+                        task_context=task_context,
+                        payload=payload,
+                        max_cycles=task.budgets.max_cycles,
+                        iteration=iteration,
+                        decide=decide,
+                    )
+            except Exception as exc:
+                history.append(
+                    "model_error",
+                    iteration=iteration,
+                    reason=str(exc),
+                    response=getattr(exc, "response", ""),
+                    usage=exc.usage if isinstance(exc, LLMError) else {},
+                )
+                console.step(
+                    iteration,
+                    task.budgets.max_cycles,
+                    "error",
+                    redact_secrets(str(exc)),
+                    ok=False,
+                )
+                status, reason = "FAILED", f"decision failed: {exc}"
+                break
+            history.append(
+                "decision",
+                iteration=iteration,
+                value=decision.model_dump(),
+                usage=call_usage,
+            )
+            if decision.action == "finish":
+                deployed = bool(decision.deployed)
+                if deployed and not _successful_shell_events(history, decision.verification_events):
+                    latest_feedback = {
+                        "status": "finish_rejected",
+                        "reason": (
+                            "finish with deployed=true requires successful verification_events"
+                        ),
+                    }
+                    history.append("finish_result", iteration=iteration, result=latest_feedback)
+                    turn_recorded = True
+                    console.step(
+                        iteration,
+                        task.budgets.max_cycles,
+                        "finish",
+                        "rejected: missing successful verification_events",
+                        ok=False,
+                        detail=latest_feedback["reason"],
+                    )
+                    continue
+                outcome = {
+                    "name": "deployment",
+                    "deployed": deployed,
+                    "reason": decision.reason,
+                    "evidence_events": decision.verification_events,
+                    "verification_events": decision.verification_events,
                 }
-                history.append("finish_result", iteration=iteration, result=latest_feedback)
+                components["deployment"] = outcome
+                history.append(
+                    "component_recorded",
+                    iteration=iteration,
+                    component="deployment",
+                    deployed=deployed,
+                    reason=decision.reason,
+                    evidence_events=decision.verification_events,
+                    verification_events=decision.verification_events,
+                )
+                history.append(
+                    "finish_result", iteration=iteration, result={"status": "finished", **outcome}
+                )
+                turn_recorded = True
+                status, reason = ("SUCCESS" if deployed else "FAILED"), decision.reason
                 console.step(
                     iteration,
                     task.budgets.max_cycles,
                     "finish",
-                    "rejected: missing successful verification_events",
-                    ok=False,
-                    detail=latest_feedback["reason"],
+                    redact_secrets(decision.reason),
+                    ok=deployed,
                 )
-                continue
-            outcome = {
-                "name": "deployment",
-                "deployed": deployed,
-                "reason": decision.reason,
-                "evidence_events": decision.verification_events,
-                "verification_events": decision.verification_events,
-            }
-            components["deployment"] = outcome
-            history.append(
-                "component_recorded",
-                iteration=iteration,
-                component="deployment",
-                deployed=deployed,
-                reason=decision.reason,
-                evidence_events=decision.verification_events,
-                verification_events=decision.verification_events,
-            )
-            history.append(
-                "finish_result", iteration=iteration, result={"status": "finished", **outcome}
-            )
-            status, reason = ("SUCCESS" if deployed else "FAILED"), decision.reason
-            console.step(
-                iteration,
-                task.budgets.max_cycles,
-                "finish",
-                redact_secrets(decision.reason),
-                ok=deployed,
-            )
-            break
-
-        if decision.action == "ask":
-            history.append(
-                "input_requested",
-                iteration=iteration,
-                inputs=[item.model_dump() for item in decision.required_inputs],
-            )
-            state = {"inputs": inputs}
-            if input_provider is not None:
-                provided = input_provider(task, state, decision)
-            else:
-                provided = prompt_for_inputs(
-                    task, state, decision, interactive=effective_interactive
-                )
-            inputs = state["inputs"]
-            missing = missing_inputs(state, decision.required_inputs)
-            if provided:
-                write_json(output / "task.json", task)
-                history.append("human_input", iteration=iteration, inputs=provided)
-            console.step(
-                iteration,
-                task.budgets.max_cycles,
-                "ask",
-                redact_secrets(decision.reason),
-                ok=not missing,
-                warn=bool(missing),
-            )
-            if missing:
-                request = {
-                    "status": "WAITING_FOR_INPUT",
-                    "reason": decision.reason,
-                    "required_inputs": [item.model_dump() for item in missing],
-                }
-                write_yaml(output / "human-request.yaml", request)
-                status, reason, latest_feedback = "WAITING_FOR_INPUT", decision.reason, request
-                history.append("input_result", iteration=iteration, result=request)
                 break
-            latest_feedback = {
-                "status": "inputs_provided",
-                "inputs": provided,
-                "values": input_feedback_values(task, provided),
-            }
-            history.append("input_result", iteration=iteration, result=latest_feedback)
-            continue
 
-        latest_feedback = _execute_shell_turn(
-            decision,
-            task,
-            sources,
-            ctx=ctx,
-            active_components=active_components,
-            execute=execute,
-            deadline=deadline,
-            sandbox=active_sandbox,
-            task_base=task_path.parent,
-        )
+            if decision.action == "ask":
+                history.append(
+                    "input_requested",
+                    iteration=iteration,
+                    inputs=[item.model_dump() for item in decision.required_inputs],
+                )
+                state = {"inputs": inputs}
+                if input_provider is not None:
+                    provided = input_provider(task, state, decision)
+                else:
+                    provided = prompt_for_inputs(
+                        task, state, decision, interactive=effective_interactive
+                    )
+                inputs = state["inputs"]
+                missing = missing_inputs(state, decision.required_inputs)
+                if provided:
+                    write_json(output / "task.json", task)
+                    history.append("human_input", iteration=iteration, inputs=provided)
+                console.step(
+                    iteration,
+                    task.budgets.max_cycles,
+                    "ask",
+                    redact_secrets(decision.reason),
+                    ok=not missing,
+                    warn=bool(missing),
+                )
+                if missing:
+                    request = {
+                        "status": "WAITING_FOR_INPUT",
+                        "reason": decision.reason,
+                        "required_inputs": [item.model_dump() for item in missing],
+                    }
+                    write_yaml(output / "human-request.yaml", request)
+                    status, reason, latest_feedback = "WAITING_FOR_INPUT", decision.reason, request
+                    history.append("input_result", iteration=iteration, result=request)
+                    turn_recorded = True
+                    break
+                latest_feedback = {
+                    "status": "inputs_provided",
+                    "inputs": provided,
+                    "values": input_feedback_values(task, provided),
+                }
+                history.append("input_result", iteration=iteration, result=latest_feedback)
+                turn_recorded = True
+                continue
+
+            commands = decision.shell_commands()
+            if (
+                step
+                and execute
+                and (effective_interactive or step_handler is not None)
+                and any(is_state_changing(cmd) for cmd in commands)
+            ):
+                action, note = (step_handler or _prompt_step_action)(decision, commands)
+                if action == "skip":
+                    latest_feedback = _record_operator_shell_outcome(
+                        history,
+                        iteration=iteration,
+                        decision=decision,
+                        commands=commands,
+                        status="skipped_by_operator",
+                        reason="Operator skipped this state-changing shell turn.",
+                    )
+                    turn_recorded = True
+                    console.step(
+                        iteration,
+                        task.budgets.max_cycles,
+                        "shell",
+                        redact_secrets(decision.reason),
+                        ok=False,
+                        warn=True,
+                        meta="skipped",
+                    )
+                    continue
+                if action == "message":
+                    latest_feedback = _record_operator_shell_outcome(
+                        history,
+                        iteration=iteration,
+                        decision=decision,
+                        commands=commands,
+                        status="skipped_by_operator",
+                        reason="Operator declined execution and sent guidance.",
+                    )
+                    if note:
+                        history.append("operator_note", iteration=iteration, message=note)
+                    turn_recorded = True
+                    console.step(
+                        iteration,
+                        task.budgets.max_cycles,
+                        "shell",
+                        redact_secrets(decision.reason),
+                        ok=False,
+                        warn=True,
+                        meta="operator guidance",
+                    )
+                    continue
+                if action == "pause":
+                    latest_feedback = _record_operator_shell_outcome(
+                        history,
+                        iteration=iteration,
+                        decision=decision,
+                        commands=commands,
+                        status="paused_by_operator",
+                        reason="Operator paused before executing this turn.",
+                    )
+                    turn_recorded = True
+                    status, reason = "PAUSED", "paused by operator (resume with --resume)"
+                    break
+
+            latest_feedback = _execute_shell_turn(
+                decision,
+                task,
+                sources,
+                ctx=ctx,
+                active_components=active_components,
+                execute=execute,
+                deadline=deadline,
+                sandbox=active_sandbox,
+                task_base=task_path.parent,
+            )
+            turn_recorded = True
+        except KeyboardInterrupt:
+            if decision is not None and not turn_recorded:
+                if decision.action == "shell":
+                    latest_feedback = _record_operator_shell_outcome(
+                        history,
+                        iteration=iteration,
+                        decision=decision,
+                        commands=decision.shell_commands(),
+                        status="interrupted_by_operator",
+                        reason="Operator interrupted command execution with Ctrl+C.",
+                    )
+                else:
+                    latest_feedback = {
+                        "status": "interrupted_by_operator",
+                        "reason": "Operator interrupted turn with Ctrl+C.",
+                    }
+                    event_name = "input_result" if decision.action == "ask" else "finish_result"
+                    history.append(event_name, iteration=iteration, result=latest_feedback)
+            if not effective_interactive and interrupt_handler is None:
+                status, reason = "PAUSED", "interrupted by operator (resume with --resume)"
+                if decision is None:
+                    iteration -= 1
+                break
+            action, note = (interrupt_handler or _prompt_interrupt_action)()
+            if action == "continue":
+                continue
+            if action == "message":
+                if note:
+                    history.append("operator_note", iteration=iteration, message=note)
+                continue
+            status, reason = "PAUSED", "paused by operator (resume with --resume)"
+            if decision is None:
+                iteration -= 1
+            break
 
     workspace_diff = sources.workspace_diff(output / "workspace")
     if workspace_diff:

@@ -205,7 +205,8 @@ class RunHistory:
         Every prior turn stays byte-for-byte identical across iterations so provider
         prefix caches hit on the entire conversation history.
         """
-        all_turns = list(self._collect_turns().values())
+        collected, initial_notes = self._collect_turns_and_notes()
+        all_turns = list(collected.values())
         if limit is None:
             turns = all_turns
         elif limit > 0:
@@ -213,9 +214,12 @@ class RunHistory:
         else:
             turns = []
         task_blob = json.dumps(task_context, ensure_ascii=False)
-        messages: list[dict[str, str]] = [
-            {"role": "user", "content": f"Task context:\n{task_blob}"}
-        ]
+        task_content = f"Task context:\n{task_blob}"
+        if initial_notes:
+            task_content += "\n\n" + "\n\n".join(
+                f"[operator guidance]\n{note}" for note in initial_notes
+            )
+        messages: list[dict[str, str]] = [{"role": "user", "content": task_content}]
         for turn in turns:
             messages.append(
                 {"role": "assistant", "content": json.dumps(turn["decision"], ensure_ascii=False)}
@@ -224,6 +228,10 @@ class RunHistory:
             if max_cycles is not None and isinstance(turn.get("iteration"), int):
                 remaining = max(0, max_cycles - turn["iteration"])
                 feedback += f"\n\nRemaining requests: {remaining}/{max_cycles}"
+            if turn.get("operator_notes"):
+                feedback += "\n\n" + "\n\n".join(
+                    f"[operator guidance]\n{note}" for note in turn["operator_notes"]
+                )
             messages.append({"role": "user", "content": feedback})
         if tail_notes:
             messages[-1]["content"] += (
@@ -232,11 +240,17 @@ class RunHistory:
         return messages
 
     def _collect_turns(self) -> dict[int, dict]:
+        turns, _ = self._collect_turns_and_notes()
+        return turns
+
+    def _collect_turns_and_notes(self) -> tuple[dict[int, dict], list[str]]:
         turns: dict[int, dict] = {}
+        initial_notes: list[str] = []
+        last_turn: dict | None = None
         for event in self._events():
             iteration = event.get("iteration")
             if event["event"] == "decision":
-                turns[iteration] = {
+                turn = {
                     "iteration": iteration,
                     "decision_event": event["sequence"],
                     "decision": {
@@ -246,6 +260,8 @@ class RunHistory:
                     },
                     "result": {"status": "not_recorded"},
                 }
+                turns[iteration] = turn
+                last_turn = turn
             elif (
                 event["event"]
                 in {"shell_result", "input_result", "record_result", "finish_result"}
@@ -259,7 +275,15 @@ class RunHistory:
                     turn["result"] = entry
                 else:
                     turn["results"] = [turn.pop("result"), entry]
-        return turns
+            elif event["event"] == "operator_note":
+                message = str(event.get("message", "")).strip()
+                if not message:
+                    continue
+                if last_turn is not None:
+                    last_turn.setdefault("operator_notes", []).append(message)
+                else:
+                    initial_notes.append(message)
+        return turns, initial_notes
 
     def usage(self) -> dict[str, int]:
         total: dict[str, int] = {}

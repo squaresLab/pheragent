@@ -223,42 +223,44 @@ def _stream_command(
                 head = (head + line)[:head_limit]
             tail = (tail + line)[-output_limit:]
 
-        while not finished:
-            ready, _, _ = select.select([stdout_fd], [], [], 0.1)
-            if ready:
-                raw = os.read(stdout_fd, 4096)
-                if not raw:
+        try:
+            while not finished:
+                ready, _, _ = select.select([stdout_fd], [], [], 0.1)
+                if ready:
+                    raw = os.read(stdout_fd, 4096)
+                    if not raw:
+                        pending = (pending + decoder.decode(b"", final=True)).replace("\r\n", "\n")
+                        if pending:
+                            consume(pending)
+                            pending = ""
+                        finished = True
+                        continue
+                    pending = (pending + decoder.decode(raw)).replace("\r\n", "\n")
+                    while "\n" in pending:
+                        line, pending = pending.split("\n", 1)
+                        consume(line + "\n")
+                elif (
+                    exited_at is not None
+                    and time.monotonic() - exited_at >= _POST_EXIT_DRAIN_SECONDS
+                ):
                     pending = (pending + decoder.decode(b"", final=True)).replace("\r\n", "\n")
                     if pending:
                         consume(pending)
                         pending = ""
                     finished = True
                     continue
-                pending = (pending + decoder.decode(raw)).replace("\r\n", "\n")
-                while "\n" in pending:
-                    line, pending = pending.split("\n", 1)
-                    consume(line + "\n")
-            elif exited_at is not None and time.monotonic() - exited_at >= _POST_EXIT_DRAIN_SECONDS:
-                pending = (pending + decoder.decode(b"", final=True)).replace("\r\n", "\n")
-                if pending:
-                    consume(pending)
-                    pending = ""
-                finished = True
-                continue
-            if process.poll() is not None:
-                if exited_at is None:
+                if process.poll() is not None:
+                    if exited_at is None:
+                        exited_at = time.monotonic()
+                elif time.monotonic() - started >= timeout:
+                    timed_out = True
+                    _terminate_process_group(process)
                     exited_at = time.monotonic()
-            elif time.monotonic() - started >= timeout:
-                timed_out = True
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    with suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-                exited_at = time.monotonic()
+        except KeyboardInterrupt:
+            _terminate_process_group(process, grace_seconds=2)
+            with suppress(OSError):
+                process.stdout.close()
+            raise
     process.wait()
     with suppress(OSError):
         process.stdout.close()
@@ -284,6 +286,25 @@ def _stream_command(
         "output_characters": output_characters,
         "output_lines": output_lines,
     }
+
+
+def _terminate_process_group(process: subprocess.Popen, *, grace_seconds: float = 5) -> None:
+    """Terminate a spawned command's process group cleanly on timeout or Ctrl+C."""
+    if process.poll() is not None:
+        return
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def is_state_changing(command: list[str]) -> bool:
+    """Return True when a shell command may mutate workspace or target state."""
+    return bool(command) and not _read_only(command)
 
 
 def _without_target_context(command: list[str], task: DeploymentTask) -> list[str]:
@@ -522,7 +543,7 @@ def execute_command(
             )
             try:
                 approved = input().strip().casefold() == "approve"
-            except EOFError, KeyboardInterrupt:
+            except (EOFError, KeyboardInterrupt):
                 approved = False
             record("approval_answered", approved=approved, command=active_command)
         if not approved:

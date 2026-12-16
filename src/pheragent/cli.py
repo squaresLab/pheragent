@@ -4,7 +4,14 @@ import argparse
 import json
 from pathlib import Path
 
-from .deployment.cli import add_deployment_parser, run_deployment_command
+from .deployment.cli import (
+    add_deployment_parser,
+    add_replay_parser,
+    add_runs_parser,
+    run_deployment_command,
+    run_replay_command,
+    run_runs_command,
+)
 from .deployment.init_task import add_init_parser, run_init_command
 from .env import load_dotenv
 from .models import DEFAULT_ABLATION_MODE, BuildRequest, to_jsonable
@@ -51,6 +58,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "deploy":
         return run_deployment_command(args)
 
+    if args.command == "replay":
+        return run_replay_command(args)
+
+    if args.command == "runs":
+        return run_runs_command(args)
+
     parser.print_help()
     return 2
 
@@ -61,6 +74,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     add_init_parser(subparsers)
     add_deployment_parser(subparsers)
+    add_replay_parser(subparsers)
+    add_runs_parser(subparsers)
 
     plan = subparsers.add_parser("plan", help="Analyze a repo and write setup block scripts.")
     _add_common_args(plan, include_dockerfile=False)
