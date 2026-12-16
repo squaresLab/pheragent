@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .deployment.cli import add_deployment_parser, run_deployment_command
+from .deployment.init_task import add_init_parser, run_init_command
 from .env import load_dotenv
 from .models import DEFAULT_ABLATION_MODE, BuildRequest, to_jsonable
 from .orchestrator import EnvironmentBuilder
@@ -44,6 +45,9 @@ def main(argv: list[str] | None = None) -> int:
         _print_batch_result(result, as_json=args.json)
         return 0 if result.ok else 1
 
+    if args.command == "init":
+        return run_init_command(args)
+
     if args.command == "deploy":
         return run_deployment_command(args)
 
@@ -55,6 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pheragent")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    add_init_parser(subparsers)
     add_deployment_parser(subparsers)
 
     plan = subparsers.add_parser("plan", help="Analyze a repo and write setup block scripts.")

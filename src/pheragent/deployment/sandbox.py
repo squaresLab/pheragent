@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,11 @@ _SENSITIVE_HOME_DIRS = (
     ".gnupg",
     ".config/gcloud",
 )
+
+
+def sandbox_supported() -> bool:
+    """Return True when bubblewrap sandboxing is natively available (Linux + bwrap)."""
+    return sys.platform == "linux" and shutil.which("bwrap") is not None
 
 
 def _repo_root() -> Path | None:

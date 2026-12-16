@@ -30,7 +30,8 @@ _CONTINUE_PROMPT = (
     "and final acceptance checks.\n"
     "Organize `script` into short numbered phases with brief `# WHY:` comments on non-obvious "
     'fixes/overrides, use `ensure_secret VAR` for generated secrets, and use `"$KUBE_CONTEXT"` for '
-    "Kubernetes context flags. Put parameterized non-secret knobs with defaults in `config_env`. "
+    "Kubernetes context flags. Keep edits macOS- and Linux-portable (avoid GNU-only `sed -i`; use "
+    "`python3 -c` or a temp file). Put parameterized non-secret knobs with defaults in `config_env`. "
     "Never hardcode secrets or [REDACTED]."
 )
 
@@ -39,7 +40,8 @@ _FALLBACK_INSTRUCTIONS = (
     'inside "$WORKSPACE" (#!/bin/sh, set -eu, ensure_secret VAR, shallow single-commit Git '
     "checkouts with no tags, KUBECONFIG/KUBE_CONTEXT, inputs, and acceptance checks are already "
     "handled outside your script). Group steps into numbered phases with `# WHY:` comments on "
-    "non-obvious workarounds and bounded readiness waits; never hardcode secrets or [REDACTED]."
+    "non-obvious workarounds, portable edits (avoid GNU-only `sed -i`), and bounded readiness "
+    "waits; never hardcode secrets or [REDACTED]."
 )
 
 _HANDOVER_PROMPT = (
