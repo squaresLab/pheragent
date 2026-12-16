@@ -11,6 +11,7 @@ task:
     - 'kubectl --context kind-eval -n argocd rollout status deployment/argocd-repo-server --timeout=180s'
     - 'kubectl --context kind-eval -n argocd rollout status statefulset/argocd-application-controller --timeout=180s'
     - 'kubectl --context kind-eval -n argocd get secret argocd-initial-admin-secret'
+    - 'kubectl --context kind-eval get --raw /api/v1/namespaces/argocd/services/https:argocd-server:443/proxy/healthz | grep -qi ok'
 sources:
   repositories:
     - location: https://github.com/argoproj/argo-cd.git

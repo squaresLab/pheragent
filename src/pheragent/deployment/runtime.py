@@ -17,6 +17,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from .console import console
+from .interaction import resolved_input_env
 from .redaction import redact_secrets
 from .sandbox import Sandbox
 from .sources import SourceWorkspace
@@ -149,15 +150,24 @@ def _stream_command(
     timeout: int,
     log_path: Path,
     sandbox: Sandbox | None = None,
+    task_base: Path | None = None,
     output_limit: int = DEFAULT_OUTPUT_LIMIT,
 ) -> dict:
     env = os.environ.copy()
     if task.environment.kubeconfig:
         env["KUBECONFIG"] = str(task.environment.kubeconfig.resolve())
+    input_env, ro_files = resolved_input_env(task, task_base)
+    env.update(input_env)
     exec_command = command
     exec_cwd = cwd
     if sandbox is not None:
-        exec_command, env = sandbox.wrap(command, env, cwd=cwd)
+        exec_command, env = sandbox.wrap(
+            command,
+            env,
+            cwd=cwd,
+            extra_env_keys=tuple(input_env),
+            ro_files=ro_files,
+        )
         exec_cwd = None
 
     started = time.monotonic()
@@ -479,6 +489,7 @@ def execute_command(
     log_path: Path,
     command: list[str] | None = None,
     sandbox: Sandbox | None = None,
+    task_base: Path | None = None,
     on_event: Callable[[str, dict], None] | None = None,
 ) -> dict:
     def record(event: str, **data) -> None:
@@ -535,6 +546,7 @@ def execute_command(
         working_directory=str(cwd),
         output_log=str(log_path),
     )
+    stream_kwargs = {"task_base": task_base} if task_base is not None else {}
     execution = _stream_command(
         resolved_command,
         task,
@@ -542,6 +554,7 @@ def execute_command(
         timeout=effective_timeout,
         log_path=log_path,
         sandbox=sandbox,
+        **stream_kwargs,
     )
     return {
         "status": "succeeded" if execution["exit_code"] == 0 else "command_failed",

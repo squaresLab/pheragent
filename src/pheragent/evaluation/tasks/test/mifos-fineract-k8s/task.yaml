@@ -6,6 +6,8 @@ task:
     deployment rolls out cleanly and passes health checks.
   check:
     - 'kubectl --context kind-eval -n fineract rollout status deployment/fineract-server --timeout=300s'
+    - 'kubectl --context kind-eval -n fineract get deploy fineract-server -o jsonpath="{.spec.template.spec.containers[0].readinessProbe.httpGet.path}" | grep -q "^/"'
+    - 'kubectl --context kind-eval get --raw /api/v1/namespaces/fineract/services/https:fineract-server:8443/proxy/fineract-provider/actuator/health | grep -q UP'
 sources:
   repositories:
     - location: https://github.com/apache/fineract.git

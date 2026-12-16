@@ -11,6 +11,7 @@ task:
     - 'kubectl --context kind-eval -n argocd wait --for=condition=Available deployment -l app.kubernetes.io/component=server --timeout=180s'
     - 'kubectl --context kind-eval -n argocd wait --for=condition=Available deployment -l app.kubernetes.io/component=repo-server --timeout=180s'
     - 'kubectl --context kind-eval -n argocd get secret argocd-initial-admin-secret'
+    - 'svc=$(kubectl --context kind-eval -n argocd get svc -l app.kubernetes.io/component=server -o jsonpath="{.items[0].metadata.name}") && test -n "$svc" && kubectl --context kind-eval get --raw "/api/v1/namespaces/argocd/services/https:${svc}:443/proxy/healthz" | grep -qi ok'
 sources:
   repositories:
     - location: https://github.com/argoproj/argo-helm.git

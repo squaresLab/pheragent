@@ -1,0 +1,18 @@
+task:
+  objective: >-
+    Deploy openIMIS (database, Django backend, and React/Nginx frontend) on this
+    host using the repository's Docker Compose setup, exposing the web interface
+    on HTTP port 80, and verify both the web UI and the backend GraphQL API
+    respond.
+  check:
+    - 'docker ps --filter publish=80 -q | grep -q .'
+    - 'curl -fsSL --retry 30 --retry-delay 5 --retry-connrefused http://localhost/ | grep -qi "openimis"'
+    - 'curl -sS --retry 20 --retry-delay 3 --retry-connrefused -o /dev/null -w "%{http_code}" http://localhost/api/graphql | grep -Eq "^(200|400|405)$"'
+sources:
+  repositories:
+    - location: https://github.com/openimis/openimis-dist_dkr.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 30

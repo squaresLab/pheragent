@@ -1,0 +1,16 @@
+task:
+  objective: >-
+    Deploy Consul Democracy (Rails application with PostgreSQL database and
+    initialized schema migrations) on this host using the repository's Docker
+    Compose setup on HTTP port 3000, and verify the web portal responds.
+  check:
+    - 'docker ps --filter publish=3000 -q | grep -q .'
+    - 'curl -fsSL --retry 30 --retry-delay 5 --retry-connrefused http://localhost:3000/ | grep -qi "consul"'
+sources:
+  repositories:
+    - location: https://github.com/consuldemocracy/consuldemocracy.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 40
+  max_runtime_minutes: 30

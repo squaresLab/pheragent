@@ -100,6 +100,7 @@ class Sandbox:
     hide_paths: tuple[Path, ...]
     kubeconfig: Path | None = None
     bwrap_bin: str = "bwrap"
+    tmp_dir: Path | None = None
 
     @classmethod
     def for_run(
@@ -133,6 +134,8 @@ class Sandbox:
         sandbox_root = resolved_workspace.parent / ".sandbox"
         home_dir = sandbox_root / "home"
         home_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir = sandbox_root / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
         kubeconfig = _export_scoped_kubeconfig(task, sandbox_root / "kubeconfig")
         hidden = tuple(
             dict.fromkeys([*_default_hide_paths(), *(p.resolve() for p in hide_paths)])
@@ -140,6 +143,7 @@ class Sandbox:
         return cls(
             workspace=resolved_workspace,
             home_dir=home_dir.resolve(),
+            tmp_dir=tmp_dir.resolve(),
             hide_paths=hidden,
             kubeconfig=kubeconfig,
             bwrap_bin=bwrap_bin,
@@ -151,6 +155,8 @@ class Sandbox:
         env: Mapping[str, str],
         *,
         cwd: Path | None = None,
+        extra_env_keys: Sequence[str] = (),
+        ro_files: Sequence[Path] = (),
     ) -> tuple[list[str], dict[str, str]]:
         """Return a bwrap-wrapped argv and a scrubbed environment dictionary."""
         target_cwd = (cwd or self.workspace).resolve()
@@ -164,8 +170,7 @@ class Sandbox:
             "/dev",
             "--proc",
             "/proc",
-            "--tmpfs",
-            "/tmp",
+            *(("--bind", str(self.tmp_dir), "/tmp") if self.tmp_dir else ("--tmpfs", "/tmp")),
         ]
         for hidden in self.hide_paths:
             if hidden.is_dir():
@@ -179,13 +184,18 @@ class Sandbox:
         argv.extend(["--bind", str(self.home_dir), str(self.home_dir)])
         if self.kubeconfig:
             argv.extend(["--ro-bind", str(self.kubeconfig), str(self.kubeconfig)])
+        for ro_file in ro_files:
+            resolved_file = ro_file.resolve()
+            if resolved_file.is_file():
+                argv.extend(["--ro-bind", str(resolved_file), str(resolved_file)])
         docker_sock = Path("/var/run/docker.sock")
         if docker_sock.exists():
             resolved_sock = docker_sock.resolve()
             argv.extend(["--bind", str(resolved_sock), str(resolved_sock)])
         argv.extend(["--chdir", str(target_cwd), "--", *command])
 
-        scrubbed = {key: env[key] for key in _SAFE_ENV_KEYS if key in env}
+        allowed_keys = (*_SAFE_ENV_KEYS, *extra_env_keys)
+        scrubbed = {key: env[key] for key in allowed_keys if key in env}
         scrubbed["HOME"] = str(self.home_dir)
         if self.kubeconfig:
             scrubbed["KUBECONFIG"] = str(self.kubeconfig)

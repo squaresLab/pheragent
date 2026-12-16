@@ -16,7 +16,7 @@ from ..deployment.components import ReflectionComponent, resolve_components
 from ..deployment.console import console
 from ..deployment.history import RunHistory
 from ..deployment.llm import LLMError
-from ..deployment.runbook import repair_runbook
+from ..deployment.runbook import generate_handover, repair_runbook
 from ..deployment.serialization import load_yaml
 from ..deployment.task import DeploymentTask
 from .external import check_external_binary, parse_external_variant, run_external_agent
@@ -183,6 +183,8 @@ def run_suite(
                             decide=decide,
                             harness_components=components,
                             sandbox=active_sandbox,
+                            interactive=False,
+                            write_handover=False,
                         )
                         should_replay = active_replay and report.get("status") == "SUCCESS"
                     eval_label = (
@@ -222,6 +224,21 @@ def run_suite(
                             source_base=task_path.parent,
                             repair_fn=repair_fn,
                         )
+                    if (
+                        external_adapter is None
+                        and decide is None
+                        and report.get("status") == "SUCCESS"
+                        and (metrics.runbook_replay_pass is True or (not should_replay and metrics.check_pass is True))
+                    ):
+                        with console.phase("Writing HANDOVER.md"):
+                            generate_handover(
+                                run_dir,
+                                RunHistory(run_dir),
+                                load_run_task(run_dir) or DeploymentTask.model_validate(load_yaml(task_path)),
+                                model=active_model,
+                                replay_passed=metrics.runbook_replay_pass,
+                                replay_duration_seconds=metrics.replay_duration_seconds,
+                            )
                     write_evaluation(run_dir, metrics)
                     _report_eval_summary(task_spec.name, metrics)
                 except BaseException:

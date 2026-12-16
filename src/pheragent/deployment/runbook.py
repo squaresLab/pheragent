@@ -1,7 +1,8 @@
-"""Post-run synthesis and repair of a clean, replayable POSIX runbook.sh."""
+"""Post-run synthesis, repair, and operator handover generation on the agent's KV-cached session."""
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 import subprocess
@@ -10,52 +11,55 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from .history import RunHistory, _is_plan_command
-from .llm import LLMClient
+from .llm import LLMClient, LLMError, format_system_prompt
 from .redaction import redact_secrets
-from .task import DeploymentTask
+from .task import Decision, DeploymentTask
 
 DEFAULT_MAX_SYNTAX_REPAIRS = 2
 _BODY_MARKER = "# Deployment steps (synthesized from verified run)"
 _FOOTER_MARKER = "# Final acceptance check"
 
-_RUNBOOK_INSTRUCTIONS = """You are a senior DevOps engineer distilling a verified deployment trace
-into a clean, minimal, deterministic POSIX shell (`sh`) deployment body.
+_CONTINUE_PROMPT = (
+    "Deployment verified. For this final step, ignore the action schema above and return ONLY one "
+    'JSON object: {"script": "<POSIX sh body>", "config_env": "<config.env.example text>"}.\n'
+    'Reproduce this deployment cleanly on a fresh target inside "$WORKSPACE". '
+    "Already handled outside your script: #!/bin/sh, set -eu, optional CONFIG_FILE sourcing, "
+    'SECRETS_FILE with `ensure_secret VAR` (reuses or generates+saves 0600 secrets idempotently), '
+    "shallow single-commit Git checkouts (no tags), KUBECONFIG/KUBE_CONTEXT, declared inputs, "
+    "and final acceptance checks.\n"
+    "Organize `script` into short numbered phases with brief `# WHY:` comments on non-obvious "
+    'fixes/overrides, use `ensure_secret VAR` for generated secrets, and use `"$KUBE_CONTEXT"` for '
+    "Kubernetes context flags. Put parameterized non-secret knobs with defaults in `config_env`. "
+    "Never hardcode secrets or [REDACTED]."
+)
 
-Context already provided BEFORE your script runs (do NOT repeat these):
-- `#!/bin/sh` and `set -eu` are already set.
-- `"$WORKSPACE"` already exists with every repository checked out at its exact pinned Git commit.
-- For Kubernetes tasks, `KUBECONFIG` and the target context are already verified.
-- All declared task inputs are already exported as environment variables.
-- The final acceptance checks (`task.check`) are appended automatically AFTER your script.
+_FALLBACK_INSTRUCTIONS = (
+    'Distill the deployment trace into JSON {"script": "<POSIX sh body>", "config_env": "..."} '
+    'inside "$WORKSPACE" (#!/bin/sh, set -eu, ensure_secret VAR, shallow single-commit Git '
+    "checkouts with no tags, KUBECONFIG/KUBE_CONTEXT, inputs, and acceptance checks are already "
+    "handled outside your script). Group steps into numbered phases with `# WHY:` comments on "
+    "non-obvious workarounds and bounded readiness waits; never hardcode secrets or [REDACTED]."
+)
 
-Rules for `script`:
-1. Emit ONLY the minimal deployment, configuration repair, and readiness-wait commands needed to
-   reproduce the verified deployment on a clean target.
-2. Omit read-only exploration (`ls`, `find`, `cat`, `sed -n`, `wc`), `plan.md` edits, and failed or
-   superseded commands.
-3. Always use `"$WORKSPACE"` (e.g., `(cd "$WORKSPACE"/repo && ...)`), never absolute per-run paths.
-   Because `runbook.sh` starts in `"$WORKSPACE"` (not inside a repo), every repo-relative file
-   edit (`python3 -c`, `sed`, `cat`) MUST also run inside `(cd "$WORKSPACE"/<repo> && ...)`.
-   Keep subshells and braces balanced across heredocs; prefer plain `cd "$WORKSPACE"/<repo>` inside
-   a subshell with each closing `)` on its own line after any heredoc terminator.
-4. Apply any required repository edits from `workspace_diff` cleanly (for example with `cat <<'EOF'`
-   or `python3 -c`). Never hardcode secrets, placeholder passwords, or `[REDACTED]`; generate random
-   secrets at runtime if required (e.g., `openssl rand -hex 32` or Python `secrets.token_hex`).
-5. Include bounded readiness waits after starting services so zero-think-time replay never races
-   container or operator startup (e.g., `kubectl wait`, `kubectl rollout status --timeout=180s`,
-   `docker compose up -d --wait`, or `curl -fsS --max-time 5 --retry 20 --retry-delay 2`).
-6. Output plain POSIX `sh` commands only—no markdown fences and no `#!/bin/sh` shebang."""
-
-_REPAIR_INSTRUCTIONS = (
-    _RUNBOOK_INSTRUCTIONS
-    + "\n\nRepair mode:\n"
-    + "The previous runbook body failed verification (`validation_error`). Return a complete, "
-    + "corrected replacement `script` body that fixes the root cause while obeying all rules above."
+_HANDOVER_PROMPT = (
+    'Now return ONLY one JSON object: {"markdown": "<concise 1-page HANDOVER.md>"} for a DevOps '
+    "engineer operating and redeploying this system without an LLM. Include:\n"
+    "1. Deployed services table (component, namespace/port, pinned image/commit, health check).\n"
+    "2. Key deviations/fixes applied (chart workarounds, sizing overrides, workarounds).\n"
+    "3. Credentials & secrets (where `.secrets.env` or Kubernetes Secrets live and safe retrieval "
+    "commands—NEVER include raw secret values).\n"
+    "4. Day-2 commands (verify health, inspect logs, redeploy to another target with "
+    "`sh runbook.sh staging.env`, and teardown)."
 )
 
 
 class RunbookDraft(BaseModel):
     script: str = Field(min_length=1)
+    config_env: str = ""
+
+
+class HandoverDraft(BaseModel):
+    markdown: str = Field(min_length=1)
 
 
 def _clean_script(raw: str) -> str:
@@ -71,48 +75,34 @@ def _clean_script(raw: str) -> str:
     return redact_secrets("\n".join(lines).strip())
 
 
-def _compact_trace(history: RunHistory) -> list[dict]:
-    events = history.events()
-    decisions = {
-        event["iteration"]: event["value"]
-        for event in events
-        if event["event"] == "decision" and "iteration" in event
-    }
-    steps: list[dict] = []
-    for event in events:
-        if event.get("event") != "shell_result" or event.get("exit_code") != 0:
-            continue
-        if _is_plan_command(event):
-            continue
-        command = event.get("command") or []
-        if not command:
-            continue
-        steps.append(
-            {
-                "sequence": event.get("sequence"),
-                "working_directory": event.get("working_directory") or ".",
-                "state_changing": bool(event.get("state_changing")),
-                "reason": decisions.get(event.get("iteration"), {}).get("reason", ""),
-                "command": shlex.join(command),
-            }
-        )
-    return steps
+def _clean_text(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return redact_secrets(text.strip())
 
 
-def _base_payload(output: Path, history: RunHistory, task: DeploymentTask) -> dict:
+def _read_workspace_diff(output: Path) -> str:
     diff_path = output / "workspace.diff"
-    if diff_path.is_file():
-        with diff_path.open(encoding="utf-8", errors="replace") as handle:
-            workspace_diff = redact_secrets(handle.read(16_000))
-    else:
-        workspace_diff = ""
-    return {
-        "objective": task.task.objective,
-        "environment": task.environment.model_dump(exclude={"kubeconfig"}),
-        "workspace_diff": workspace_diff,
-        "successful_commands": _compact_trace(history),
-        "acceptance_checks": task.task.check,
-    }
+    if not diff_path.is_file():
+        return ""
+    with diff_path.open(encoding="utf-8", errors="replace") as handle:
+        return redact_secrets(handle.read(16_000))
+
+
+def _write_config_env(output: Path, config_env: str) -> None:
+    cleaned = _clean_text(config_env)
+    if cleaned and "[REDACTED]" not in cleaned:
+        (output / "config.env.example").write_text(cleaned + "\n", encoding="utf-8")
+
+
+def _repair_prompt(error: str) -> str:
+    return (
+        f"Previous script failed verification:\n{redact_secrets(error)}\n\n"
+        'Return corrected JSON {"script": "<POSIX sh body>", "config_env": "<config.env.example>"} '
+        "fixing the root cause."
+    )
 
 
 def _assemble_runbook(history: RunHistory, task: DeploymentTask, body: str) -> str:
@@ -134,12 +124,12 @@ def _extract_body(runbook_text: str) -> str:
     return body.strip()
 
 
-def _validate_static(runbook_text: str, body: str) -> str | None:
+def _validate_static(runbook_text: str, body: str, config_env: str = "") -> str | None:
     """Fast, side-effect-free POSIX syntax and secret-placeholder check."""
-    if "[REDACTED]" in body:
+    if "[REDACTED]" in body or "[REDACTED]" in config_env:
         return (
-            "Runbook body contains literal '[REDACTED]'. Generate secrets at runtime "
-            "(e.g., openssl rand -hex 32) or reference environment variables instead."
+            "Output contains literal '[REDACTED]'. Use `ensure_secret VAR` or environment "
+            "variables instead of hardcoding secrets."
         )
     completed = subprocess.run(
         ["sh", "-n"],
@@ -157,42 +147,211 @@ def _validate_static(runbook_text: str, body: str) -> str | None:
     return None
 
 
-def _draft_valid_runbook(
+def _continuation_session(
+    output: Path, history: RunHistory, task: DeploymentTask
+) -> tuple[str, list[dict[str, str]]] | None:
+    """Reconstruct the agent's exact KV-cached conversation prefix plus prior runbook turns."""
+    events = history.events()
+    last_request = next(
+        (ev for ev in reversed(events) if ev.get("event") == "model_request"),
+        None,
+    )
+    if last_request is None:
+        return None
+    instructions = last_request.get("instructions")
+    raw_task = (last_request.get("payload") or {}).get("task")
+    if not isinstance(instructions, str) or not isinstance(raw_task, dict):
+        return None
+
+    chat_task = {k: v for k, v in raw_task.items() if k != "workspace"}
+    system_prompt = format_system_prompt(instructions, Decision)
+    messages = history.conversation_messages(chat_task, max_cycles=task.budgets.max_cycles)
+
+    synth_prompt = _CONTINUE_PROMPT
+    workspace_diff = _read_workspace_diff(output).strip()
+    if workspace_diff:
+        synth_prompt += f"\n\nWorkspace diff:\n{workspace_diff}"
+    messages[-1]["content"] = f"{messages[-1]['content']}\n\n{synth_prompt}"
+
+    for ev in events:
+        if ev.get("event") not in {"runbook_synthesized", "runbook_repaired"}:
+            continue
+        script = ev.get("script")
+        if not isinstance(script, str) or not script:
+            continue
+        trigger_error = ev.get("trigger_error")
+        if isinstance(trigger_error, str) and trigger_error:
+            messages.append({"role": "user", "content": _repair_prompt(trigger_error)})
+        draft_obj: dict[str, str] = {"script": script}
+        if isinstance(ev.get("config_env"), str) and ev["config_env"]:
+            draft_obj["config_env"] = ev["config_env"]
+        messages.append(
+            {"role": "assistant", "content": json.dumps(draft_obj, ensure_ascii=False)}
+        )
+        syntax_error = ev.get("syntax_error")
+        if isinstance(syntax_error, str) and syntax_error:
+            messages.append({"role": "user", "content": _repair_prompt(syntax_error)})
+    return system_prompt, messages
+
+
+def _state_changing_trace(history: RunHistory) -> list[dict]:
+    """Compact fallback trace of state-changing commands only (omits read-only exploration)."""
+    steps: list[dict] = []
+    for event in history.events():
+        if event.get("event") != "shell_result" or not event.get("state_changing"):
+            continue
+        if _is_plan_command(event):
+            continue
+        command = event.get("command") or []
+        if not command:
+            continue
+        exit_code = event.get("exit_code")
+        entry: dict = {
+            "sequence": event.get("sequence"),
+            "working_directory": event.get("working_directory") or ".",
+            "command": shlex.join(command),
+            "exit_code": exit_code,
+        }
+        if exit_code != 0:
+            execution = (event.get("result") or {}).get("execution") or {}
+            err_tail = (execution.get("stderr") or execution.get("stdout") or "").strip()
+            if err_tail:
+                entry["error_tail"] = redact_secrets(err_tail[-240:])
+        steps.append(entry)
+    return steps
+
+
+def _fallback_payload(
+    output: Path,
     history: RunHistory,
     task: DeploymentTask,
     *,
+    previous_script: str | None = None,
+    validation_error: str | None = None,
+) -> dict:
+    payload: dict = {
+        "objective": task.task.objective,
+        "environment": task.environment.model_dump(exclude={"kubeconfig"}),
+        "workspace_diff": _read_workspace_diff(output),
+        "state_changing_commands": _state_changing_trace(history),
+        "acceptance_checks": task.task.check,
+    }
+    if previous_script is not None:
+        payload["previous_script"] = previous_script
+    if validation_error is not None:
+        payload["validation_error"] = redact_secrets(validation_error)
+    return payload
+
+
+def _draft_via_continuation(
+    output: Path,
+    history: RunHistory,
+    task: DeploymentTask,
+    *,
+    client: LLMClient,
     model: str,
     event_name: str,
-    instructions: str,
-    payload: dict,
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    trigger_error: str | None,
     max_syntax_repairs: int,
 ) -> str:
-    client = LLMClient(model=model)
-    current_instructions = instructions
-    current_payload = dict(payload)
+    thread = [dict(msg) for msg in messages]
+    if trigger_error:
+        thread.append({"role": "user", "content": _repair_prompt(trigger_error)})
+
     assembled = ""
     for attempt in range(max_syntax_repairs + 1):
         draft, usage = client.complete(
             RunbookDraft,
-            instructions=current_instructions,
-            payload=current_payload,
+            system_prompt=system_prompt,
+            messages=thread,
         )
         body = _clean_script(draft.script)
+        config_env = _clean_text(draft.config_env)
         assembled = _assemble_runbook(history, task, body)
-        static_error = _validate_static(assembled, body)
+        static_error = _validate_static(assembled, body, config_env)
         history.append(
             event_name,
             model=model,
             attempt=attempt + 1,
+            mode="session",
+            script=body,
+            **({"config_env": config_env} if config_env else {}),
             syntax_ok=static_error is None,
+            **(
+                {"trigger_error": redact_secrets(trigger_error)}
+                if trigger_error and attempt == 0
+                else {}
+            ),
             **({"syntax_error": static_error} if static_error else {}),
             usage=usage,
         )
         if static_error is None or attempt == max_syntax_repairs:
+            if static_error is None:
+                _write_config_env(output, config_env)
             return assembled
-        current_instructions = _REPAIR_INSTRUCTIONS
+        draft_obj: dict[str, str] = {"script": body}
+        if config_env:
+            draft_obj["config_env"] = config_env
+        thread.append({"role": "assistant", "content": json.dumps(draft_obj, ensure_ascii=False)})
+        thread.append({"role": "user", "content": _repair_prompt(static_error)})
+    return assembled
+
+
+def _draft_via_fallback(
+    output: Path,
+    history: RunHistory,
+    task: DeploymentTask,
+    *,
+    client: LLMClient,
+    model: str,
+    event_name: str,
+    previous_script: str | None,
+    validation_error: str | None,
+    max_syntax_repairs: int,
+) -> str:
+    base = _fallback_payload(
+        output,
+        history,
+        task,
+        previous_script=previous_script,
+        validation_error=validation_error,
+    )
+    current_payload = dict(base)
+    assembled = ""
+    for attempt in range(max_syntax_repairs + 1):
+        draft, usage = client.complete(
+            RunbookDraft,
+            instructions=_FALLBACK_INSTRUCTIONS,
+            payload=current_payload,
+        )
+        body = _clean_script(draft.script)
+        config_env = _clean_text(draft.config_env)
+        assembled = _assemble_runbook(history, task, body)
+        static_error = _validate_static(assembled, body, config_env)
+        history.append(
+            event_name,
+            model=model,
+            attempt=attempt + 1,
+            mode="fallback",
+            script=body,
+            **({"config_env": config_env} if config_env else {}),
+            syntax_ok=static_error is None,
+            **(
+                {"trigger_error": redact_secrets(validation_error)}
+                if validation_error and attempt == 0
+                else {}
+            ),
+            **({"syntax_error": static_error} if static_error else {}),
+            usage=usage,
+        )
+        if static_error is None or attempt == max_syntax_repairs:
+            if static_error is None:
+                _write_config_env(output, config_env)
+            return assembled
         current_payload = {
-            **payload,
+            **base,
             "previous_script": body,
             "validation_error": static_error,
         }
@@ -207,14 +366,35 @@ def synthesize_runbook(
     model: str,
     max_syntax_repairs: int = DEFAULT_MAX_SYNTAX_REPAIRS,
 ) -> str:
-    """Synthesize a syntax-checked runbook body inside a deterministic envelope."""
-    return _draft_valid_runbook(
+    """Synthesize a syntax-checked runbook.sh (+ config.env.example) via the KV-cached session."""
+    client = LLMClient(model=model)
+    session = _continuation_session(output, history, task)
+    if session is not None:
+        system_prompt, messages = session
+        try:
+            return _draft_via_continuation(
+                output,
+                history,
+                task,
+                client=client,
+                model=model,
+                event_name="runbook_synthesized",
+                system_prompt=system_prompt,
+                messages=messages,
+                trigger_error=None,
+                max_syntax_repairs=max_syntax_repairs,
+            )
+        except LLMError:
+            pass
+    return _draft_via_fallback(
+        output,
         history,
         task,
+        client=client,
         model=model,
         event_name="runbook_synthesized",
-        instructions=_RUNBOOK_INSTRUCTIONS,
-        payload=_base_payload(output, history, task),
+        previous_script=None,
+        validation_error=None,
         max_syntax_repairs=max_syntax_repairs,
     )
 
@@ -229,18 +409,105 @@ def repair_runbook(
     error: str,
     max_syntax_repairs: int = DEFAULT_MAX_SYNTAX_REPAIRS,
 ) -> str:
-    """Repair a failing runbook.sh using the exact replay error and static syntax gate."""
-    payload = {
-        **_base_payload(output, history, task),
-        "previous_script": _extract_body(current_script),
-        "validation_error": redact_secrets(error),
-    }
-    return _draft_valid_runbook(
+    """Repair a failing runbook.sh on the same KV-cached session, keeping config.env in sync."""
+    client = LLMClient(model=model)
+    session = _continuation_session(output, history, task)
+    if session is not None:
+        system_prompt, messages = session
+        if messages[-1]["role"] != "assistant":
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"script": _extract_body(current_script)}, ensure_ascii=False
+                    ),
+                }
+            )
+        try:
+            return _draft_via_continuation(
+                output,
+                history,
+                task,
+                client=client,
+                model=model,
+                event_name="runbook_repaired",
+                system_prompt=system_prompt,
+                messages=messages,
+                trigger_error=error,
+                max_syntax_repairs=max_syntax_repairs,
+            )
+        except LLMError:
+            pass
+    return _draft_via_fallback(
+        output,
         history,
         task,
+        client=client,
         model=model,
         event_name="runbook_repaired",
-        instructions=_REPAIR_INSTRUCTIONS,
-        payload=payload,
+        previous_script=_extract_body(current_script),
+        validation_error=error,
         max_syntax_repairs=max_syntax_repairs,
     )
+
+
+def generate_handover(
+    output: Path,
+    history: RunHistory,
+    task: DeploymentTask,
+    *,
+    model: str,
+    replay_passed: bool | None = None,
+    replay_duration_seconds: float | None = None,
+) -> Path | None:
+    """Generate a concise HANDOVER.md once after verification/replay on the same KV-cached session."""
+    client = LLMClient(model=model)
+    session = _continuation_session(output, history, task)
+    draft: HandoverDraft | None = None
+    usage: dict[str, int] = {}
+    mode = "session"
+    if session is not None:
+        system_prompt, messages = session
+        thread = [dict(msg) for msg in messages]
+        if thread[-1]["role"] == "user":
+            thread[-1]["content"] = f"{thread[-1]['content']}\n\n{_HANDOVER_PROMPT}"
+        else:
+            thread.append({"role": "user", "content": _HANDOVER_PROMPT})
+        try:
+            draft, usage = client.complete(
+                HandoverDraft,
+                system_prompt=system_prompt,
+                messages=thread,
+            )
+        except LLMError:
+            draft = None
+    if draft is None:
+        mode = "fallback"
+        runbook_path = output / "runbook.sh"
+        runbook_text = runbook_path.read_text(encoding="utf-8") if runbook_path.is_file() else ""
+        payload = {
+            "objective": task.task.objective,
+            "environment": task.environment.model_dump(exclude={"kubeconfig"}),
+            "runbook_body": _extract_body(runbook_text),
+            "acceptance_checks": task.task.check,
+        }
+        try:
+            draft, usage = client.complete(
+                HandoverDraft,
+                instructions=_HANDOVER_PROMPT,
+                payload=payload,
+            )
+        except LLMError:
+            return None
+    markdown = _clean_text(draft.markdown)
+    if replay_passed is not None:
+        status_label = "PASS" if replay_passed else "FAIL"
+        dur_note = f" in {replay_duration_seconds:.1f}s" if replay_duration_seconds is not None else ""
+        markdown += (
+            f"\n\n---\n**Replay Verification:** `{status_label}`{dur_note} "
+            "(clean target, 0 LLM tokens)\n"
+        )
+    handover_path = output / "HANDOVER.md"
+    handover_path.write_text(markdown.strip() + "\n", encoding="utf-8")
+    history.append("handover_generated", model=model, mode=mode, usage=usage)
+    return handover_path

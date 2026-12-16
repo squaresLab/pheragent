@@ -14,6 +14,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from ..deployment.redaction import redact_secrets
 from ..deployment.task import DeploymentTask
 
 
@@ -120,7 +121,9 @@ def replay_runbook(
             f"sh {shlex.quote(str(runbook))}", cwd=workspace, env=env, timeout=timeout
         )
         if code != 0:
-            diag = _replay_diagnostics(task, runbook.read_text(encoding="utf-8", errors="replace"))
+            diag = _replay_diagnostics(
+                task, runbook.read_text(encoding="utf-8", errors="replace"), workspace=workspace
+            )
             base_err = err or f"runbook exited with code {code}"
             return ReplayOutcome(
                 passed=False,
@@ -135,7 +138,9 @@ def replay_runbook(
             parts = [f"post-replay check failed: {check.failed_command}"]
             if check.error:
                 parts.append(check.error)
-            diag = _replay_diagnostics(task, runbook.read_text(encoding="utf-8", errors="replace"))
+            diag = _replay_diagnostics(
+                task, runbook.read_text(encoding="utf-8", errors="replace"), workspace=workspace
+            )
             if diag:
                 parts.append(diag)
             error = "\n".join(parts)
@@ -223,7 +228,79 @@ def force_rmtree(path: Path) -> None:
             path.rename(stale)
 
 
-def _replay_diagnostics(task: DeploymentTask | None, runbook_text: str) -> str:
+_SKIP_LOG_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__"})
+
+
+def _workspace_log_tails(workspace: Path | None) -> str:
+    """Capture tails of recently written *.log files so daemon crashes are visible to repair."""
+    if workspace is None or not workspace.is_dir():
+        return ""
+    candidates: list[tuple[float, Path]] = []
+    for root, dirs, files in os.walk(workspace):
+        dirs[:] = [d for d in dirs if d not in _SKIP_LOG_DIRS]
+        for fname in files:
+            if not fname.endswith(".log"):
+                continue
+            path = Path(root) / fname
+            with contextlib.suppress(OSError):
+                stat = path.stat()
+                if stat.st_size > 0:
+                    candidates.append((stat.st_mtime, path))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    chunks: list[str] = []
+    for _, path in candidates[:2]:
+        with contextlib.suppress(OSError):
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            tail = "\n".join(lines[-20:]).strip()
+            if tail:
+                rel = path.relative_to(workspace)
+                chunks.append(f"[{rel}]\n{redact_secrets(tail)}")
+    return "workspace_logs:\n" + "\n".join(chunks) if chunks else ""
+
+
+_FAILING_POD_STATES = (
+    "CrashLoopBackOff",
+    "Error",
+    "Init:CrashLoopBackOff",
+    "Init:Error",
+    "CreateContainerConfigError",
+    "ImagePullBackOff",
+    "ErrImagePull",
+)
+
+
+def _k8s_failing_pod_logs(context: str | None, pod_rows: list[str]) -> str:
+    """Capture redacted log tails from up to 2 crashing pods so replay repair sees stack traces."""
+    chunks: list[str] = []
+    for row in pod_rows:
+        parts = row.split()
+        if len(parts) < 4:
+            continue
+        namespace, pod, _ready, status = parts[0], parts[1], parts[2], parts[3]
+        if not any(state in status for state in _FAILING_POD_STATES):
+            continue
+        cmd = ["kubectl"]
+        if context:
+            cmd.extend(["--context", context])
+        cmd.extend(["-n", namespace, "logs", pod, "--all-containers=true", "--tail=25"])
+        out = _quick_capture(cmd)
+        if not out:
+            cmd_prev = [*cmd, "--previous"]
+            out = _quick_capture(cmd_prev)
+        if out:
+            tail = "\n".join(out.splitlines()[-20:]).strip()
+            if tail:
+                chunks.append(f"[{namespace}/{pod} ({status})]\n{redact_secrets(tail)}")
+        if len(chunks) >= 2:
+            break
+    return "k8s_failing_pod_logs:\n" + "\n".join(chunks) if chunks else ""
+
+
+def _replay_diagnostics(
+    task: DeploymentTask | None, runbook_text: str, *, workspace: Path | None = None
+) -> str:
     """Capture a compact read-only snapshot of target state when replay fails."""
     sections: list[str] = []
     if task is not None and task.environment.type == "kubernetes":
@@ -240,11 +317,17 @@ def _replay_diagnostics(task: DeploymentTask | None, runbook_text: str) -> str:
             ]
             if rows:
                 sections.append("k8s_pods:\n" + "\n".join(rows[:20]))
+                pod_logs = _k8s_failing_pod_logs(task.environment.context, rows)
+                if pod_logs:
+                    sections.append(pod_logs)
     if "docker" in runbook_text:
         out = _quick_capture(["docker", "ps", "-a", "--format", "{{.Names}}\t{{.Status}}"])
         if out:
             sections.append("docker_ps:\n" + "\n".join(out.splitlines()[:20]))
-    return "\n".join(sections)[:1000]
+    logs = _workspace_log_tails(workspace)
+    if logs:
+        sections.append(logs)
+    return "\n".join(sections)[:2400]
 
 
 def _quick_capture(argv: list[str]) -> str:

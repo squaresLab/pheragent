@@ -11,6 +11,9 @@ task:
   check:
     - 'helm --kube-context mojaloop -n mojaloop status moja'
     - 'kubectl --context mojaloop -n mojaloop wait --for=condition=Available deployment --all --timeout=300s'
+    - 'kubectl --context mojaloop -n mojaloop get deploy -l app.kubernetes.io/name=centralledger-service -o jsonpath="{.items[0].spec.template.spec.containers[0].readinessProbe.httpGet.path}" | grep -q "^/"'
+    - 'svc=$(kubectl --context mojaloop -n mojaloop get svc -l app.kubernetes.io/name=centralledger-service -o jsonpath="{.items[0].metadata.name}") && port=$(kubectl --context mojaloop -n mojaloop get svc "$svc" -o jsonpath="{.spec.ports[0].port}") && test -n "$svc" && kubectl --context mojaloop get --raw "/api/v1/namespaces/mojaloop/services/http:${svc}:${port}/proxy/health" | grep -qi ok'
+    - 'svc=$(kubectl --context mojaloop -n mojaloop get svc -l app.kubernetes.io/name=ml-api-adapter -o jsonpath="{.items[0].metadata.name}") && port=$(kubectl --context mojaloop -n mojaloop get svc "$svc" -o jsonpath="{.spec.ports[0].port}") && test -n "$svc" && kubectl --context mojaloop get --raw "/api/v1/namespaces/mojaloop/services/http:${svc}:${port}/proxy/health" | grep -qi ok'
 sources:
   repositories:
     - location: https://github.com/mojaloop/helm.git

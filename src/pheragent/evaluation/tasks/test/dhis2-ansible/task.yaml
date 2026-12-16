@@ -1,0 +1,15 @@
+task:
+  objective: >-
+    Deploy DHIS2 on this Ubuntu host using the repository's official Ansible
+    installer (dhis2-server-tools under deploy/), and verify DHIS2 responds
+    with pong on /api/system/ping.
+  check:
+    - 'curl -kfsS --retry 30 --retry-delay 5 --retry-connrefused https://localhost/dhis/api/system/ping | grep -qx pong || curl -kfsS --retry 10 --retry-delay 3 --retry-connrefused https://localhost/api/system/ping | grep -qx pong'
+sources:
+  repositories:
+    - location: https://github.com/dhis2/dhis2-server-tools.git
+environment:
+  type: shell
+budgets:
+  max_cycles: 45
+  max_runtime_minutes: 45

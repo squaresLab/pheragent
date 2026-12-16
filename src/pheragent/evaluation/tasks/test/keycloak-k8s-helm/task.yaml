@@ -1,0 +1,25 @@
+task:
+  objective: >-
+    Deploy Keycloak onto the provided Kubernetes cluster (context kind-eval)
+    in the keycloak namespace as Helm release keycloak using the charts/keycloakx
+    Helm chart from the repository. Keep health endpoints and readiness probes
+    enabled, and verify the Keycloak pods become Ready, /health/ready returns UP,
+    and the master realm endpoint responds.
+  check:
+    - 'helm --kube-context kind-eval -n keycloak status keycloak >/dev/null'
+    - 'kubectl --context kind-eval -n keycloak wait --for=condition=ready pod -l app.kubernetes.io/instance=keycloak --timeout=300s >/dev/null'
+    - 'kubectl --context kind-eval -n keycloak get pod -l app.kubernetes.io/instance=keycloak -o jsonpath="{.items[0].spec.containers[0].readinessProbe.httpGet.path}" | grep -q "^/"'
+    - 'pod=$(kubectl --context kind-eval -n keycloak get pod -l app.kubernetes.io/instance=keycloak -o jsonpath="{.items[0].metadata.name}") && test -n "$pod" && kubectl --context kind-eval get --raw "/api/v1/namespaces/keycloak/pods/http:${pod}:9000/proxy/health/ready" | grep -q UP'
+    - 'svc=$(kubectl --context kind-eval -n keycloak get svc -l app.kubernetes.io/instance=keycloak -o name | sed "s|^service/||" | grep -v headless | head -n1) && port=$(kubectl --context kind-eval -n keycloak get svc "$svc" -o jsonpath="{.spec.ports[0].port}") && test -n "$svc" && kubectl --context kind-eval get --raw "/api/v1/namespaces/keycloak/services/http:${svc}:${port}/proxy/realms/master" | grep -q "\"realm\""'
+sources:
+  repositories:
+    - location: https://github.com/codecentric/helm-charts.git
+environment:
+  type: kubernetes
+  context: kind-eval
+constraints:
+  allowed_namespaces:
+    - keycloak
+budgets:
+  max_cycles: 35
+  max_runtime_minutes: 25

@@ -7,8 +7,8 @@ task:
     respond successfully.
   check:
     - 'docker stack services vote | grep -q vote_vote'
-    - 'curl -fsS --retry 20 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:5000/'
-    - 'curl -fsS --retry 20 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:5001/'
+    - 'curl -fsS --retry 20 --retry-delay 2 --retry-connrefused http://localhost:5000/ | grep -qiE "cats|dogs|vote"'
+    - 'curl -fsS --retry 20 --retry-delay 2 --retry-connrefused http://localhost:5001/ | grep -qiE "cats|dogs|result"'
 sources:
   repositories:
     - location: https://github.com/dockersamples/example-voting-app.git

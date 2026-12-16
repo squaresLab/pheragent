@@ -4,7 +4,8 @@ task:
     host using the repository's Docker Compose setup, and verify the web portal
     responds over HTTPS.
   check:
-    - 'curl -kfsS --retry 30 --retry-delay 5 --retry-connrefused -o /dev/null https://localhost/'
+    - 'curl -kfsSL --retry 30 --retry-delay 5 --retry-connrefused https://localhost/ | grep -qi "bahmni"'
+    - 'curl -kfsS --retry 20 --retry-delay 5 --retry-connrefused https://localhost/openmrs/ws/rest/v1/session | grep -q "sessionId"'
 sources:
   repositories:
     - location: https://github.com/Bahmni/bahmni-docker.git

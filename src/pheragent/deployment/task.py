@@ -69,7 +69,27 @@ class TaskInput(StrictModel):
 class InputRequest(StrictModel):
     name: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
     prompt: str = Field(min_length=1)
+    kind: Literal["text", "choice", "confirm", "file", "secret"] = "text"
     sensitive: bool = False
+    default: str | None = None
+    choices: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_request(self) -> InputRequest:
+        if self.kind == "secret":
+            self.sensitive = True
+        if self.sensitive and self.default is not None:
+            raise ValueError("sensitive inputs cannot declare a default value")
+        if self.kind == "choice" and not self.choices:
+            raise ValueError("choice inputs require at least one option in choices")
+        if self.kind == "choice" and self.default is not None and self.default not in self.choices:
+            raise ValueError("choice default must be one of choices")
+        if self.kind == "confirm" and self.default is not None:
+            normalized = self.default.strip().lower()
+            if normalized not in {"true", "false", "yes", "no", "y", "n"}:
+                raise ValueError("confirm default must be true/false or yes/no")
+            self.default = "true" if normalized in {"true", "yes", "y"} else "false"
+        return self
 
 
 class DeploymentTask(StrictModel):

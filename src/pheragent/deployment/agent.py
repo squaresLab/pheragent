@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import time
 from collections.abc import Sequence
@@ -11,10 +12,16 @@ from pathlib import Path
 from .components import HarnessComponent, TurnContext, build_instructions, default_components
 from .console import console, format_duration
 from .history import RunHistory
-from .interaction import input_state, missing_inputs, prompt_for_inputs
+from .interaction import (
+    InputProvider,
+    input_feedback_values,
+    input_state,
+    missing_inputs,
+    prompt_for_inputs,
+)
 from .llm import LLMClient, LLMError, check_credentials
 from .redaction import redact_secrets
-from .runbook import synthesize_runbook
+from .runbook import generate_handover, synthesize_runbook
 from .runtime import execute_command
 from .sandbox import Sandbox
 from .serialization import load_yaml, write_json, write_yaml
@@ -36,6 +43,20 @@ Follow the task objective and constraints. Output ONE JSON object per turn:
 Start by locating deployment entrypoints and observing target state. Prefer repository-defined
 entrypoints and minimal source-supported repairs. Respect all task constraints, and finish
 immediately once the acceptance checks pass without extra unrequested edits."""
+
+
+_INTERACTIVE_GUIDANCE = (
+    "\n\nHuman collaboration: Before mutating the target, inspect the repo and target first. "
+    "If external operator decisions are required (domain/Ingress, external DB, KMS/private "
+    "credentials, persistence mode), batch them into one concise ask with kind "
+    "(text/choice/confirm/file/secret), choices, and sensible defaults; only ask again later "
+    "if a new external requirement arises."
+)
+
+_AUTONOMOUS_GUIDANCE = (
+    "\n\nAutonomous mode: Use pre-supplied task inputs and safe local defaults/generated secrets. "
+    "Avoid calling ask unless completely blocked by a missing external credential with no default."
+)
 
 
 def _restored_state(history: RunHistory) -> tuple[dict, dict, int]:
@@ -200,6 +221,7 @@ def _execute_shell_turn(
     execute: bool,
     deadline: float,
     sandbox: Sandbox | None,
+    task_base: Path | None = None,
 ) -> dict:
     """Run every validated argv command in one shell turn and return all outputs."""
     commands = decision.shell_commands()
@@ -226,6 +248,7 @@ def _execute_shell_turn(
             timeout=max(1, int(remaining)),
             log_path=ctx.output / "actions" / log_name,
             sandbox=sandbox,
+            task_base=task_base,
             on_event=lambda event, data, _iteration=ctx.iteration: ctx.history.append(
                 event, iteration=_iteration, **data
             ),
@@ -263,6 +286,9 @@ def run_deployment_agent(
     decide=None,
     harness_components: Sequence[HarnessComponent] | None = None,
     sandbox: bool = False,
+    interactive: bool = True,
+    input_provider: InputProvider | None = None,
+    write_handover: bool = True,
 ) -> dict:
     started = time.monotonic()
     task_path = task_path.resolve()
@@ -285,7 +311,18 @@ def run_deployment_agent(
         tuple(harness_components) if harness_components is not None else default_components()
     )
     harness_names = [component.name for component in active_components]
-    instructions = build_instructions(_BASE_INSTRUCTIONS, active_components)
+    non_interactive_env = os.getenv("PHERAGENT_NON_INTERACTIVE", "").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    effective_interactive = interactive and not non_interactive_env
+    mode_guidance = (
+        _INTERACTIVE_GUIDANCE
+        if (effective_interactive or input_provider is not None)
+        else _AUTONOMOUS_GUIDANCE
+    )
+    instructions = build_instructions(_BASE_INSTRUCTIONS + mode_guidance, active_components)
 
     write_json(output / "task.json", task)
     history = RunHistory(output)
@@ -323,6 +360,7 @@ def run_deployment_agent(
     client = LLMClient(model=model)
     components, latest_feedback, start_iteration = _restored_state(history)
     inputs = input_state(task, task_path.parent)
+    initial_inputs = json.loads(json.dumps(inputs))
     status, reason = "BUDGET_EXHAUSTED", "request budget exhausted"
     iteration = start_iteration
 
@@ -336,7 +374,7 @@ def run_deployment_agent(
             "objective": task.task.objective,
             "target": task.environment.model_dump(exclude={"kubeconfig"}),
             "constraints": task.constraints.model_dump(),
-            "available_inputs": inputs,
+            "available_inputs": initial_inputs,
             "sources": list(sources.sources),
             "workspace": str(output / "workspace"),
             **({"check": task.task.check} if task.task.check else {}),
@@ -449,7 +487,12 @@ def run_deployment_agent(
                 inputs=[item.model_dump() for item in decision.required_inputs],
             )
             state = {"inputs": inputs}
-            provided = prompt_for_inputs(task, state, decision)
+            if input_provider is not None:
+                provided = input_provider(task, state, decision)
+            else:
+                provided = prompt_for_inputs(
+                    task, state, decision, interactive=effective_interactive
+                )
             inputs = state["inputs"]
             missing = missing_inputs(state, decision.required_inputs)
             if provided:
@@ -473,7 +516,11 @@ def run_deployment_agent(
                 status, reason, latest_feedback = "WAITING_FOR_INPUT", decision.reason, request
                 history.append("input_result", iteration=iteration, result=request)
                 break
-            latest_feedback = {"status": "inputs_provided", "inputs": provided}
+            latest_feedback = {
+                "status": "inputs_provided",
+                "inputs": provided,
+                "values": input_feedback_values(task, provided),
+            }
             history.append("input_result", iteration=iteration, result=latest_feedback)
             continue
 
@@ -486,6 +533,7 @@ def run_deployment_agent(
             execute=execute,
             deadline=deadline,
             sandbox=active_sandbox,
+            task_base=task_path.parent,
         )
 
     workspace_diff = sources.workspace_diff(output / "workspace")
@@ -503,6 +551,9 @@ def run_deployment_agent(
     runbook = output / "runbook.sh"
     runbook.write_text(runbook_text, encoding="utf-8")
     runbook.chmod(0o755)
+    if status == "SUCCESS" and decide is None and write_handover:
+        with console.phase("Writing HANDOVER.md"):
+            generate_handover(output, history, task, model=model)
     report = {
         "status": status,
         "reason": reason,

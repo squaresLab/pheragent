@@ -1,0 +1,28 @@
+task:
+  objective: >-
+    Deploy OpenG2P onto the provided AWS Kubernetes cluster (context openg2p)
+    in the openg2p namespace using the repository's Helm deployment route
+    (base infrastructure and core Odoo-backed OpenG2P services). Base AWS and
+    Kubernetes infrastructure (cluster, storage class, ingress) is already
+    provided; do not provision new cloud infrastructure or switch Kubernetes
+    contexts. Keep chart health probes enabled and verify that OpenG2P
+    deployments reach Available state and the web login endpoint responds.
+  check:
+    - 'kubectl --context openg2p -n openg2p get deploy -o name | grep -qiE "odoo|openg2p|social-registry|pbms"'
+    - 'kubectl --context openg2p -n openg2p wait --for=condition=Available deployment --all --timeout=300s'
+    - 'dep=$(kubectl --context openg2p -n openg2p get deploy -o name | sed "s|^deployment.apps/||" | grep -iE "odoo|openg2p|social-registry|pbms" | head -n1) && test -n "$dep" && kubectl --context openg2p -n openg2p get deploy "$dep" -o jsonpath="{.spec.template.spec.containers[0].readinessProbe.httpGet.path}" | grep -q "^/"'
+    - 'svc=$(kubectl --context openg2p -n openg2p get svc -o name | sed "s|^service/||" | grep -iE "odoo|openg2p|social-registry|pbms" | head -n1) && port=$(kubectl --context openg2p -n openg2p get svc "$svc" -o jsonpath="{.spec.ports[0].port}") && test -n "$svc" && kubectl --context openg2p get --raw "/api/v1/namespaces/openg2p/services/http:${svc}:${port}/proxy/web/login" | grep -qiE "odoo|openg2p"'
+sources:
+  repositories:
+    - location: https://github.com/OpenG2P/openg2p-deployment.git
+environment:
+  type: kubernetes
+  context: openg2p
+constraints:
+  allow_new_infrastructure: false
+  allow_destructive_actions: false
+  allowed_namespaces:
+    - openg2p
+budgets:
+  max_cycles: 100
+  max_runtime_minutes: 120

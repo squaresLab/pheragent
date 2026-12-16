@@ -289,17 +289,41 @@ class RunHistory:
             "",
             "# Prerequisites",
             'mkdir -p "$WORKSPACE"',
+            'CONFIG_FILE="${1:-$RUN_DIR/config.env}"',
+            'if [ -r "$CONFIG_FILE" ]; then',
+            "  set -a",
+            '  . "$CONFIG_FILE"',
+            "  set +a",
+            "fi",
+            'SECRETS_FILE="${SECRETS_FILE:-$WORKSPACE/.secrets.env}"',
+            "ensure_secret() {",
+            '  case "$1" in',
+            "    ''|*[!A-Za-z0-9_]*|[0-9]*) return 1 ;;",
+            "  esac",
+            '  eval "_sec_val=\\${$1:-}"',
+            '  if [ -z "$_sec_val" ] && [ -r "$SECRETS_FILE" ]; then',
+            '    _sec_val=$(awk -F= -v k="$1" \'$1 == k {sub(/^[^=]*=/, ""); v=$0} END {printf "%s", v}\' "$SECRETS_FILE")',
+            "  fi",
+            '  if [ -z "$_sec_val" ]; then',
+            "    _sec_val=$(openssl rand -hex 32 2>/dev/null || python3 -c 'import secrets; print(secrets.token_hex(32))')",
+            '    mkdir -p "$(dirname "$SECRETS_FILE")"',
+            '    (umask 077 && printf \'%s=%s\\n\' "$1" "$_sec_val" >> "$SECRETS_FILE")',
+            "  fi",
+            '  eval "$1=\\$_sec_val; export $1"',
+            "}",
             "# Provide a clean target and the pinned sources under WORKSPACE.",
         ]
         if task.environment.type == "kubernetes":
+            ctx = shlex.quote(task.environment.context or "")
             lines.extend(
                 [
                     "# HUMAN INPUT KUBECONFIG: credentials for the declared Kubernetes target.",
                     'KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"',
                     "export KUBECONFIG",
                     'test -r "$KUBECONFIG"',
-                    f'test "$(kubectl config current-context)" = '
-                    f"{shlex.quote(task.environment.context or '')}",
+                    f'KUBE_CONTEXT="${{KUBE_CONTEXT:-{ctx}}}"',
+                    "export KUBE_CONTEXT",
+                    'kubectl config get-contexts "$KUBE_CONTEXT" >/dev/null',
                 ]
             )
         source_event = next((e for e in events if e["event"] == "sources_acquired"), None)
@@ -347,7 +371,8 @@ class RunHistory:
             lines.extend(_comment(f"HUMAN INPUT {name}: {prompt}"))
             item = inputs.get(name)
             if item and item.value is not None:
-                value = f"export {name}={shlex.quote(item.value)}"
+                quoted_val = shlex.quote(item.value)
+                value = f': "${{{name}:={quoted_val}}}"; export {name}'
                 if redact_secrets(value) != value:
                     gaps.append(f"Input {name} may contain a secret; provide it at replay time")
                 else:
@@ -380,8 +405,16 @@ class RunHistory:
             and all(not any(ch.isspace() for ch in item) for item in task.task.check)
             else task.task.check
         )
+        ctx = task.environment.context if task.environment.type == "kubernetes" else None
         for check_cmd in commands:
-            lines.append(f'(cd "$WORKSPACE" && {check_cmd})')
+            rendered = check_cmd
+            if ctx:
+                rendered = re.sub(
+                    rf"(--(?:kube-)?context(?:=|\s+)){re.escape(ctx)}(?=\s|$)",
+                    r'\1"$KUBE_CONTEXT"',
+                    rendered,
+                )
+            lines.append(f'(cd "$WORKSPACE" && {rendered})')
         return lines
 
     def runbook(self, task: DeploymentTask) -> str:

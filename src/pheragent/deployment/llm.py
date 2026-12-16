@@ -85,6 +85,19 @@ def check_credentials(model: str, *, base_url: str | None = None) -> None:
         raise ValueError("OPENAI_API_KEY is required before acquiring deployment sources")
 
 
+def format_system_prompt(instructions: str, response_model: type[BaseModel]) -> str:
+    """Format the system prompt and compact JSON schema shared across cached turns."""
+    schema_hint = json.dumps(
+        _compact_schema(response_model.model_json_schema()),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return (
+        f"{instructions.rstrip()}\n\n"
+        f"Return one JSON object matching this JSON Schema:\n{schema_hint}"
+    )
+
+
 class LLMClient:
     """Return structurally validated Pydantic output across any LiteLLM provider."""
 
@@ -109,7 +122,8 @@ class LLMClient:
         self,
         response_model: type[T],
         *,
-        instructions: str,
+        instructions: str = "",
+        system_prompt: str | None = None,
         payload: dict[str, Any] | None = None,
         messages: Sequence[dict[str, str]] | None = None,
         max_output_tokens: int | None = None,
@@ -129,20 +143,16 @@ class LLMClient:
         content = ""
         usage: dict[str, int] = {}
         attempts = 0
-        schema_hint = json.dumps(
-            _compact_schema(response_model.model_json_schema()),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
-        system_prompt = (
-            f"{instructions.rstrip()}\n\n"
-            f"Return one JSON object matching this JSON Schema:\n{schema_hint}"
+        resolved_system = (
+            system_prompt
+            if system_prompt is not None
+            else format_system_prompt(instructions, response_model)
         )
         request_messages = (
-            [{"role": "system", "content": system_prompt}, *messages]
+            [{"role": "system", "content": resolved_system}, *messages]
             if messages is not None
             else [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": resolved_system},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ]
         )
@@ -161,9 +171,9 @@ class LLMClient:
             request["reasoning_effort"] = self.reasoning_effort
 
         span_input = (
-            {"instructions": instructions, "messages": list(messages)}
+            {"instructions": instructions or resolved_system, "messages": list(messages)}
             if messages is not None
-            else {"instructions": instructions, "payload": payload}
+            else {"instructions": instructions or resolved_system, "payload": payload}
         )
         saw_content_policy = False
         with span(

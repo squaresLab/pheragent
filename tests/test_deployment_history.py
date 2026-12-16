@@ -589,7 +589,8 @@ def test_synthesize_runbook_preserves_deterministic_envelope_and_logs_usage(
     assert "openssl rand -hex 16" in script
     assert "```" not in script
     assert script.count("#!/bin/sh") == 1
-    assert '(cd "$WORKSPACE" && kubectl --context kind-eval -n app get pods)' in script
+    assert 'KUBE_CONTEXT="${KUBE_CONTEXT:-kind-eval}"' in script
+    assert '(cd "$WORKSPACE" && kubectl --context "$KUBE_CONTEXT" -n app get pods)' in script
     assert seen_payloads[0]["workspace_diff"] == "+replicas: 2\n"
     assert "[REDACTED]" in seen_payloads[1]["validation_error"]
     assert history.usage()["total_tokens"] == 290
@@ -788,6 +789,479 @@ def test_runbook_header_shallow_git_fetch_checks_out_pinned_sha(tmp_path: Path) 
     )
     assert completed.returncode == 0, completed.stderr
     assert (ws / "demo" / "app.txt").read_text(encoding="utf-8") == "v1\n"
+
+
+def test_synthesize_runbook_includes_failed_state_changing_commands_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pheragent.deployment.llm import LLMClient
+    from pheragent.deployment.runbook import RunbookDraft, synthesize_runbook
+
+    history = RunHistory(tmp_path)
+    history.append(
+        "shell_result",
+        iteration=1,
+        command=["ls", "missing"],
+        working_directory=".",
+        state_changing=False,
+        exit_code=2,
+        result={"status": "failed", "execution": {"exit_code": 2, "stderr": "No such file"}},
+    )
+    history.append(
+        "shell_result",
+        iteration=2,
+        command=["kubectl", "apply", "-k", "manifests/crds"],
+        working_directory="argo-cd",
+        state_changing=True,
+        exit_code=1,
+        result={
+            "status": "failed",
+            "execution": {
+                "exit_code": 1,
+                "stderr": "metadata.annotations: Too long: must have at most 262144 bytes",
+            },
+        },
+    )
+    history.append(
+        "shell_result",
+        iteration=3,
+        command=["kubectl", "apply", "--server-side", "-f", "manifests/crds/applicationset-crd.yaml"],
+        working_directory="argo-cd",
+        state_changing=True,
+        exit_code=0,
+        result={"status": "succeeded", "execution": {"exit_code": 0}},
+    )
+
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy Argo CD"},
+            "sources": {"repositories": ["argo-cd"]},
+            "environment": {"type": "kubernetes", "context": "kind-eval"},
+        }
+    )
+
+    seen_payloads: list[dict] = []
+
+    def _fake_complete(self, _model_cls, *, instructions, payload, **_kw):
+        seen_payloads.append(payload)
+        return (
+            RunbookDraft(script='(cd "$WORKSPACE"/argo-cd && kubectl apply --server-side -k manifests/crds)'),
+            {"input_tokens": 50, "output_tokens": 20, "total_tokens": 70, "requests": 1},
+        )
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+    synthesize_runbook(tmp_path, history, task, model="gpt-5.6-terra")
+
+    cmds = seen_payloads[0]["state_changing_commands"]
+    assert len(cmds) == 2
+    assert "kubectl apply -k manifests/crds" in cmds[0]["command"]
+    assert cmds[0]["exit_code"] == 1
+    assert "Too long" in cmds[0]["error_tail"]
+    assert cmds[1]["exit_code"] == 0
+
+
+def test_synthesize_and_repair_runbook_continue_agent_kv_session(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pheragent.deployment.llm import LLMClient, format_system_prompt
+    from pheragent.deployment.runbook import RunbookDraft, repair_runbook, synthesize_runbook
+    from pheragent.deployment.task import Decision
+
+    history = RunHistory(tmp_path)
+    agent_instructions = "You are a senior DevOps engineer."
+    task_context = {
+        "objective": "Deploy demo",
+        "target": {"type": "shell"},
+        "sources": ["demo"],
+        "workspace": "/tmp/run/workspace",
+    }
+    history.append(
+        "model_request",
+        iteration=1,
+        model="gpt-5.6-terra",
+        instructions=agent_instructions,
+        payload={"task": task_context},
+    )
+    history.append(
+        "decision",
+        iteration=1,
+        value={"action": "shell", "reason": "Install", "commands": [["./install.sh"]]},
+    )
+    history.append(
+        "shell_result",
+        iteration=1,
+        command=["./install.sh"],
+        working_directory="demo",
+        state_changing=True,
+        exit_code=0,
+        result={"status": "succeeded", "execution": {"exit_code": 0, "stdout": "ok"}},
+    )
+    history.append(
+        "model_request",
+        iteration=2,
+        model="gpt-5.6-terra",
+        instructions=agent_instructions,
+        payload={"task": task_context},
+    )
+    history.append(
+        "decision",
+        iteration=2,
+        value={"action": "finish", "reason": "Done", "deployed": True, "verification_events": [3]},
+    )
+    history.append(
+        "finish_result",
+        iteration=2,
+        result={"status": "finished", "name": "deployment", "deployed": True},
+    )
+
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy demo", "check": ["test -f demo/ok"]},
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+
+    calls: list[dict] = []
+
+    def _fake_complete(self, _model_cls, *, system_prompt=None, messages=None, **_kw):
+        calls.append({"system_prompt": system_prompt, "messages": list(messages or [])})
+        if len(calls) == 1:
+            return (
+                RunbookDraft(script='(cd "$WORKSPACE"/demo && ./install.sh)'),
+                {"input_tokens": 200, "cached_tokens": 180, "output_tokens": 30, "total_tokens": 230, "requests": 1},
+            )
+        return (
+            RunbookDraft(script='(cd "$WORKSPACE"/demo && ./install.sh --wait)'),
+            {"input_tokens": 250, "cached_tokens": 225, "output_tokens": 35, "total_tokens": 285, "requests": 1},
+        )
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+    expected_system = format_system_prompt(agent_instructions, Decision)
+    expected_prefix = history.conversation_messages(
+        {k: v for k, v in task_context.items() if k != "workspace"},
+        max_cycles=task.budgets.max_cycles,
+    )
+
+    first = synthesize_runbook(tmp_path, history, task, model="gpt-5.6-terra")
+    assert len(calls) == 1
+    assert calls[0]["system_prompt"] == expected_system
+    # Every prior turn before the final finish_result stays byte-for-byte identical for KV caching
+    assert calls[0]["messages"][:-1] == expected_prefix[:-1]
+    assert calls[0]["messages"][-1]["role"] == "user"
+    assert [m["role"] for m in calls[0]["messages"]] == ["user", "assistant", "user", "assistant", "user"]
+
+    repaired = repair_runbook(
+        tmp_path, history, task, model="gpt-5.6-terra", current_script=first, error="exit 1: not ready"
+    )
+    assert len(calls) == 2
+    assert calls[1]["system_prompt"] == expected_system
+    assert calls[1]["messages"][: len(calls[0]["messages"])] == calls[0]["messages"]
+    assert calls[1]["messages"][-2]["role"] == "assistant"
+    assert "./install.sh" in calls[1]["messages"][-2]["content"]
+    assert calls[1]["messages"][-1]["role"] == "user"
+    assert "exit 1: not ready" in calls[1]["messages"][-1]["content"]
+    assert "./install.sh --wait" in repaired
+
+
+def test_synthesize_runbook_falls_back_when_session_continuation_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from pheragent.deployment.llm import LLMClient, LLMError
+    from pheragent.deployment.runbook import RunbookDraft, synthesize_runbook
+
+    history = RunHistory(tmp_path)
+    history.append(
+        "model_request",
+        iteration=1,
+        model="gpt-5.6-terra",
+        instructions="Deploy app.",
+        payload={"task": {"objective": "Deploy app", "target": {"type": "shell"}}},
+    )
+    history.append(
+        "shell_result",
+        iteration=1,
+        command=["./deploy.sh"],
+        working_directory="app",
+        state_changing=True,
+        exit_code=0,
+        result={"status": "succeeded", "execution": {"exit_code": 0}},
+    )
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy app"},
+            "sources": {"repositories": ["app"]},
+            "environment": {"type": "shell"},
+        }
+    )
+
+    modes: list[str] = []
+
+    def _fake_complete(self, _model_cls, *, messages=None, payload=None, **_kw):
+        if messages is not None:
+            modes.append("session")
+            raise LLMError("schema mismatch", status="invalid_response")
+        modes.append("fallback")
+        assert payload is not None
+        assert len(payload["state_changing_commands"]) == 1
+        return (
+            RunbookDraft(script='(cd "$WORKSPACE"/app && ./deploy.sh)'),
+            {"input_tokens": 60, "output_tokens": 20, "total_tokens": 80, "requests": 1},
+        )
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+    script = synthesize_runbook(tmp_path, history, task, model="gpt-5.6-terra")
+    assert modes == ["session", "fallback"]
+    assert "./deploy.sh" in script
+
+
+def test_typed_inputs_defaults_noninteractive_and_sandbox_passthrough(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from pheragent.deployment import interaction
+    from pheragent.deployment.sandbox import Sandbox
+    from pheragent.deployment.task import Decision, InputRequest
+
+    cert = tmp_path / "tls.crt"
+    cert.write_text("CERT\n", encoding="utf-8")
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy with typed inputs"},
+            "sources": {"repositories": ["app"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    reqs = [
+        InputRequest(name="DOMAIN", prompt="Domain (blank for internal)", kind="text", default=""),
+        InputRequest(
+            name="DB_MODE",
+            prompt="Database mode",
+            kind="choice",
+            choices=["in-cluster", "external-rds"],
+            default="in-cluster",
+        ),
+        InputRequest(name="PERSIST", prompt="Enable PVCs", kind="confirm", default="false"),
+        InputRequest(name="TLS_CERT", prompt="TLS cert path", kind="file"),
+        InputRequest(name="API_SECRET", prompt="API secret", kind="secret"),
+    ]
+    ask = Decision(action="ask", reason="Collect external config", required_inputs=reqs)
+
+    # Autonomous mode auto-applies defaults without blocking even if stdin is a TTY.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    state = {"inputs": interaction.input_state(task, tmp_path)}
+    auto = interaction.prompt_for_inputs(task, state, ask, interactive=False)
+    assert auto == ["DOMAIN", "DB_MODE", "PERSIST"]
+    assert task.inputs["DOMAIN"].value == ""
+    assert task.inputs["DB_MODE"].value == "in-cluster"
+    assert task.inputs["PERSIST"].value == "false"
+
+    # Interactive mode prompts for the remaining file + secret inputs.
+    monkeypatch.setattr("builtins.input", lambda _p="": str(cert))
+    monkeypatch.setattr(interaction, "getpass", lambda _p="": "top-secret-xyz")
+    rest = interaction.prompt_for_inputs(task, state, ask, interactive=True)
+    assert rest == ["TLS_CERT", "API_SECRET"]
+    assert task.inputs["TLS_CERT"].from_file == cert.resolve()
+    assert task.inputs["API_SECRET"].from_env == "API_SECRET"
+
+    feedback = interaction.input_feedback_values(task, ["DOMAIN", "DB_MODE", "TLS_CERT", "API_SECRET"])
+    assert feedback["DOMAIN"] == ""
+    assert feedback["DB_MODE"] == "in-cluster"
+    assert feedback["TLS_CERT"] == "$TLS_CERT_FILE"
+    assert "top-secret-xyz" not in feedback["API_SECRET"]
+
+    # Sandbox passes declared inputs + read-only file bind + persistent tmp_dir while hiding host secrets.
+    input_env, ro_files = interaction.resolved_input_env(task, tmp_path)
+    assert input_env["API_SECRET"] == "top-secret-xyz"
+    assert input_env["TLS_CERT_FILE"] == str(cert.resolve())
+    assert ro_files == (cert.resolve(),)
+
+    ws = tmp_path / "run" / "workspace"
+    ws.mkdir(parents=True)
+    sb_home = tmp_path / "run" / ".sandbox" / "home"
+    sb_home.mkdir(parents=True)
+    sb_tmp = tmp_path / "run" / ".sandbox" / "tmp"
+    sb_tmp.mkdir(parents=True)
+    sb = Sandbox(workspace=ws, home_dir=sb_home, tmp_dir=sb_tmp, hide_paths=(), bwrap_bin="/usr/bin/bwrap")
+    argv, scrubbed = sb.wrap(
+        ["env"],
+        {"PATH": "/usr/bin", "OPENAI_API_KEY": "sk-host-secret", **input_env},
+        extra_env_keys=tuple(input_env),
+        ro_files=ro_files,
+    )
+    assert "OPENAI_API_KEY" not in scrubbed
+    assert scrubbed["API_SECRET"] == "top-secret-xyz"
+    assert scrubbed["TLS_CERT_FILE"] == str(cert.resolve())
+    assert "--bind" in argv and str(sb_tmp) in argv
+    assert str(cert.resolve()) in argv
+    monkeypatch.delenv("API_SECRET", raising=False)
+
+
+def test_runbook_ensure_secret_is_idempotent_0600_and_respects_env_override(tmp_path: Path) -> None:
+    import stat
+    import subprocess
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    history = RunHistory(run_dir)
+    history.append("sources_acquired", sources={"sources": []})
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Test ensure_secret"},
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    header_lines, _ = history.runbook_header(task)
+    script = run_dir / "runbook.sh"
+    script.write_text(
+        "\n".join(header_lines) + "\nensure_secret DB_PASSWORD\nprintf '%s' \"$DB_PASSWORD\"\n",
+        encoding="utf-8",
+    )
+    ws = tmp_path / "ws"
+    env = {"PATH": "/usr/bin:/bin", "RUNBOOK_WORKSPACE": str(ws)}
+
+    r1 = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, check=True)
+    r2 = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True, check=True)
+    assert len(r1.stdout) >= 32
+    assert r1.stdout == r2.stdout  # idempotent across re-runs
+
+    secrets_file = ws / ".secrets.env"
+    assert secrets_file.is_file()
+    assert stat.S_IMODE(secrets_file.stat().st_mode) == 0o600
+
+    # Explicit env override wins without overwriting .secrets.env
+    r3 = subprocess.run(
+        ["sh", str(script)],
+        env={**env, "DB_PASSWORD": "operator-provided-pass"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert r3.stdout == "operator-provided-pass"
+
+
+def test_handover_bundle_writes_config_env_and_handover_md(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pheragent.deployment.llm import LLMClient
+    from pheragent.deployment.runbook import (
+        HandoverDraft,
+        RunbookDraft,
+        generate_handover,
+        synthesize_runbook,
+    )
+
+    history = RunHistory(tmp_path)
+    history.append(
+        "model_request",
+        iteration=1,
+        model="gpt-5.6-terra",
+        instructions="Deploy app.",
+        payload={"task": {"objective": "Deploy app", "target": {"type": "shell"}}},
+    )
+    history.append(
+        "decision",
+        iteration=1,
+        value={"action": "finish", "reason": "Done", "deployed": True, "verification_events": []},
+    )
+    history.append("finish_result", iteration=1, result={"status": "finished", "deployed": True})
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy app"},
+            "sources": {"repositories": ["app"]},
+            "environment": {"type": "shell"},
+        }
+    )
+
+    def _fake_complete(self, model_cls, **_kw):
+        if model_cls is RunbookDraft:
+            return (
+                RunbookDraft(
+                    script="# 1. Secrets\nensure_secret DB_PASSWORD\n# WHY: start app\necho up",
+                    config_env="DOMAIN=app.local\nINGRESS_ENABLED=false",
+                ),
+                {"input_tokens": 100, "cached_tokens": 90, "output_tokens": 30, "total_tokens": 130, "requests": 1},
+            )
+        assert model_cls is HandoverDraft
+        return (
+            HandoverDraft(markdown="# Handover\n- Service: app\n- Secrets: `$WORKSPACE/.secrets.env`"),
+            {"input_tokens": 140, "cached_tokens": 125, "output_tokens": 40, "total_tokens": 180, "requests": 1},
+        )
+
+    monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+    synthesize_runbook(tmp_path, history, task, model="gpt-5.6-terra")
+    assert (tmp_path / "config.env.example").read_text(encoding="utf-8") == "DOMAIN=app.local\nINGRESS_ENABLED=false\n"
+
+    handover_path = generate_handover(
+        tmp_path,
+        history,
+        task,
+        model="gpt-5.6-terra",
+        replay_passed=True,
+        replay_duration_seconds=42.3,
+    )
+    assert handover_path == tmp_path / "HANDOVER.md"
+    content = handover_path.read_text(encoding="utf-8")
+    assert "# Handover" in content
+    assert "**Replay Verification:** `PASS` in 42.3s" in content
+
+
+def test_k8s_failing_pod_logs_captures_redacted_crashloop_logs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pheragent.evaluation import replay as replay_mod
+
+    monkeypatch.setattr(
+        replay_mod,
+        "_quick_capture",
+        lambda argv: "FATAL: Connection refused DB_PASSWORD=supersecretpassword123\n",
+    )
+    rows = [
+        "egov egov-mdms-service-1 1/1 Running 0 5m",
+        "egov egov-user-1 0/1 CrashLoopBackOff 5 5m",
+    ]
+    out = replay_mod._k8s_failing_pod_logs("digit-hcm", rows)
+    assert "k8s_failing_pod_logs:" in out
+    assert "[egov/egov-user-1 (CrashLoopBackOff)]" in out
+    assert "Connection refused" in out
+    assert "supersecretpassword123" not in out
+
+
+
+def test_replay_diagnostics_captures_workspace_log_tails_on_failure(tmp_path: Path) -> None:
+    from pheragent.evaluation.replay import replay_runbook
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    runbook = run_dir / "runbook.sh"
+    runbook.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'WORKSPACE=${RUNBOOK_WORKSPACE:-"$PWD"}\n'
+        'mkdir -p "$WORKSPACE/app"\n'
+        'echo "FATAL: sqlite native addon mismatch API_TOKEN=secret1234567890" > "$WORKSPACE/app/daemon.log"\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    runbook.chmod(0o755)
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Run daemon"},
+            "sources": {"repositories": ["app"]},
+            "environment": {"type": "shell"},
+        }
+    )
+
+    outcome = replay_runbook(run_dir, task)
+    assert outcome.passed is False
+    assert outcome.error is not None
+    assert "workspace_logs:" in outcome.error
+    assert "[app/daemon.log]" in outcome.error
+    assert "sqlite native addon mismatch" in outcome.error
+    assert "secret1234567890" not in outcome.error
+
 
 
 

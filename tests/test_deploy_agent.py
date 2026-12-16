@@ -1327,6 +1327,7 @@ def test_agent_compacts_outputs_after_content_policy_error(
 
     monkeypatch.setattr(agent_module, "check_credentials", lambda *_a, **_kw: None)
     monkeypatch.setattr(agent_module, "synthesize_runbook", lambda *_a, **_kw: "#!/bin/sh\n")
+    monkeypatch.setattr(agent_module, "generate_handover", lambda *_a, **_kw: None)
     seen_messages: list[list[dict]] = []
 
     def _fake_complete(self, _cls, *, instructions, messages=None, **_kw):

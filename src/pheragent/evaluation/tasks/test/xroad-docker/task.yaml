@@ -4,7 +4,8 @@ task:
     supported Docker route, and verify the Security Server admin UI on port
     4000 responds over HTTPS.
   check:
-    - 'curl -kfsS --retry 25 --retry-delay 5 --retry-connrefused -o /dev/null https://localhost:4000/'
+    - 'docker ps --filter publish=4000 -q | grep -q .'
+    - 'curl -kfsSL --retry 25 --retry-delay 5 --retry-connrefused https://localhost:4000/ | grep -qi "x-road"'
 sources:
   repositories:
     - location: https://github.com/nordic-institute/X-Road.git

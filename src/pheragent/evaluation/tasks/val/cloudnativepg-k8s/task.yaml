@@ -10,6 +10,7 @@ task:
     - 'kubectl --context kind-eval get crd clusters.postgresql.cnpg.io'
     - 'kubectl --context kind-eval -n cnpg-system wait --for=condition=Available deployment -l app.kubernetes.io/name=cloudnative-pg --timeout=180s'
     - 'kubectl --context kind-eval -n pg-demo wait --for=condition=Ready cluster/cluster-example --timeout=240s'
+    - 'kubectl --context kind-eval -n pg-demo exec cluster-example-1 -- psql -U postgres -tAc "SELECT 1" | grep -qx 1'
 sources:
   repositories:
     - location: https://github.com/cloudnative-pg/cloudnative-pg.git
