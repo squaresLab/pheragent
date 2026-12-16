@@ -19,6 +19,14 @@ _BLOCKED_STATUSES = {"policy_denied", "declined", "approval_required"}
 
 
 class RunMetrics(BaseModel):
+    """Per-run deployment metrics.
+
+    Execution counts (`shell_commands`, `failed_commands`, `cmd_failure_rate`,
+    `repeated_commands`, `repeated_command_ratio`, `read_commands`, `write_commands`,
+    `read_to_write_ratio`) measure executed shell commands only (`exit_code is not None`).
+    Blocked/unexecuted shell attempts are tracked separately in `policy_blocks`.
+    """
+
     run_name: str
     task_name: str | None = None
     status: str
@@ -185,9 +193,13 @@ def _task_key(metrics: RunMetrics) -> str:
     return parts[1] if len(parts) == 3 else "default"
 
 
-def _run_succeeded(metrics: RunMetrics) -> bool:
+def is_verified_success(status: str | None, check_pass: bool | None) -> bool:
     """Verified deployment success requires both reported SUCCESS and passing task.check."""
-    return metrics.status == "SUCCESS" and metrics.check_pass is True
+    return status == "SUCCESS" and check_pass is True
+
+
+def _run_succeeded(metrics: RunMetrics) -> bool:
+    return is_verified_success(metrics.status, metrics.check_pass)
 
 
 def evaluate_run(
@@ -222,10 +234,12 @@ def evaluate_run(
     ]
     cycles = int(report.get("cycles") or len(decisions))
 
-    executed, failed = _command_outcomes(shells)
-    repeated = _count_repeated_commands(shells)
-    reads = sum(1 for event in shells if not _is_state_changing(event))
-    writes = len(shells) - reads
+    executed_shells = [event for event in shells if _exit_code(event) is not None]
+    executed = len(executed_shells)
+    failed = sum(1 for event in executed_shells if _exit_code(event) != 0)
+    repeated = _count_repeated_commands(executed_shells)
+    reads = sum(1 for event in executed_shells if not _is_state_changing(event))
+    writes = executed - reads
 
     status = str(report.get("status") or "UNKNOWN")
     task = load_run_task(run_dir) if (verify or replay) else None
@@ -258,7 +272,7 @@ def evaluate_run(
         if check_pass is None and outcome.check is not None:
             check_pass = outcome.check.passed
 
-    false_positive = _false_positive(status, check_pass, replay_pass)
+    false_positive = is_false_positive(status, check_pass, replay_pass)
     llm_seconds, shell_seconds = timing_breakdown(events)
 
     return RunMetrics(
@@ -280,11 +294,11 @@ def evaluate_run(
         false_positive=false_positive,
         runbook_gap_count=_count_runbook_gaps(runbook_text),
         cycles=cycles,
-        shell_commands=len(shells),
+        shell_commands=executed,
         failed_commands=failed,
         cmd_failure_rate=_ratio(failed, executed),
         repeated_commands=repeated,
-        repeated_command_ratio=_ratio(repeated, len(shells)),
+        repeated_command_ratio=_ratio(repeated, executed),
         read_commands=reads,
         write_commands=writes,
         read_to_write_ratio=round(reads / writes, 2) if writes else None,
@@ -315,7 +329,7 @@ def _run_name(run_dir: Path) -> str:
     return run_dir.parent.name if run_dir.name == "run" and run_dir.parent.name else run_dir.name
 
 
-def _false_positive(
+def is_false_positive(
     status: str, check_pass: bool | None, replay_pass: bool | None
 ) -> bool | None:
     if check_pass is None and replay_pass is None:
@@ -351,19 +365,6 @@ def _is_state_changing(event: dict) -> bool:
     if "state_changing" in event:
         return bool(event["state_changing"])
     return bool((event.get("result") or {}).get("state_changing", False))
-
-
-def _command_outcomes(shells: list[dict]) -> tuple[int, int]:
-    executed = 0
-    failed = 0
-    for event in shells:
-        code = _exit_code(event)
-        if code is None:
-            continue
-        executed += 1
-        if code != 0:
-            failed += 1
-    return executed, failed
 
 
 def _count_repeated_commands(shells: list[dict]) -> int:

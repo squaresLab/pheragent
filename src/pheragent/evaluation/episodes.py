@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from ..deployment.history import RunHistory
 from ..deployment.redaction import redact_secrets
+from .metrics import is_verified_success
 
 _FORBIDDEN_SPLITS = {"val", "test"}
 _EXCERPT_LIMIT = 600
@@ -170,7 +171,7 @@ def _build_action_trace(events: Sequence[dict]) -> list[ActionStep]:
 def _classify_outcome(
     metrics: dict, events: Sequence[dict], action_trace: Sequence[ActionStep]
 ) -> Literal["verified_success", "agent_failure", "infra_failure"]:
-    if metrics.get("status") == "SUCCESS" and metrics.get("check_pass") is True:
+    if is_verified_success(metrics.get("status"), metrics.get("check_pass")):
         return "verified_success"
     event_types = {event.get("event") for event in events}
     if event_types & {"model_error", "source_acquisition_failed"}:

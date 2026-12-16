@@ -133,14 +133,14 @@ def test_evaluate_run_computes_all_deterministic_metrics(tmp_path: Path) -> None
     assert m.components_not_deployed == 1
     assert m.runbook_gap_count == 1
     assert m.cycles == 4
-    assert m.shell_commands == 4
+    assert m.shell_commands == 3
     assert m.failed_commands == 1
     assert m.cmd_failure_rate == round(1 / 3, 4)
     assert m.repeated_commands == 1
-    assert m.repeated_command_ratio == 0.25
+    assert m.repeated_command_ratio == round(1 / 3, 4)
     assert m.read_commands == 2
-    assert m.write_commands == 2
-    assert m.read_to_write_ratio == 1.0
+    assert m.write_commands == 1
+    assert m.read_to_write_ratio == 2.0
     assert m.duration_seconds == 125.4
     assert m.total_tokens == 9000
     assert m.avg_input_tokens_per_cycle == 2000.0
@@ -169,7 +169,7 @@ def test_render_summary_and_write_evaluation(tmp_path: Path) -> None:
 
     assert metrics_path.exists()
     assert summary_path.read_text(encoding="utf-8") == table
-    expected = "| sample | SUCCESS | — | — | 1 | 4 | 33.3% | 25.0% | 9.0k | 2m 05s | 0 |"
+    expected = "| sample | SUCCESS | — | — | 1 | 4 | 33.3% | 33.3% | 9.0k | 2m 05s | 0 |"
     assert expected in table
 
 
@@ -1244,6 +1244,79 @@ def test_analyze_trajectories_classifies_intents_errors_and_blocks_test_split(
     test_dir.mkdir(parents=True)
     with pytest.raises(ValueError, match="refusing to analyze holdout test"):
         analyze_trajectories([test_dir])
+
+
+def test_evaluate_run_uses_executed_commands_consistently_and_keeps_policy_blocks_separate(
+    tmp_path: Path,
+) -> None:
+    from pheragent.deployment.history import RunHistory
+    from pheragent.evaluation.episodes import _classify_outcome
+    from pheragent.evaluation.metrics import is_verified_success
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    history = RunHistory(run_dir)
+    # 2 executed commands (1 read, 1 write failed), plus 2 blocked/unexecuted commands (exit_code=None)
+    history.append(
+        "shell_result",
+        iteration=1,
+        command=["ls"],
+        working_directory=".",
+        state_changing=False,
+        exit_code=0,
+        result={"status": "succeeded", "execution": {"exit_code": 0}},
+    )
+    history.append(
+        "shell_result",
+        iteration=2,
+        command=["kubectl", "apply", "-f", "app.yaml"],
+        working_directory=".",
+        state_changing=True,
+        exit_code=1,
+        result={"status": "command_failed", "execution": {"exit_code": 1}},
+    )
+    history.append(
+        "shell_result",
+        iteration=3,
+        command=["sudo", "rm", "-rf", "/"],
+        working_directory=".",
+        state_changing=True,
+        exit_code=None,
+        result={"status": "policy_denied", "policy": "denied: destructive"},
+    )
+    history.append(
+        "shell_result",
+        iteration=4,
+        command=["sudo", "rm", "-rf", "/"],
+        working_directory=".",
+        state_changing=True,
+        exit_code=None,
+        result={"status": "policy_denied", "policy": "denied: destructive"},
+    )
+    (run_dir / "final-report.json").write_text(
+        json.dumps({"status": "SUCCESS", "cycles": 4, "duration_seconds": 5.0}),
+        encoding="utf-8",
+    )
+
+    metrics = evaluate_run(run_dir)
+    assert metrics.shell_commands == 2
+    assert metrics.failed_commands == 1
+    assert metrics.cmd_failure_rate == 0.5
+    assert metrics.repeated_commands == 0
+    assert metrics.repeated_command_ratio == 0.0
+    assert metrics.read_commands == 1
+    assert metrics.write_commands == 1
+    assert metrics.read_to_write_ratio == 1.0
+    assert metrics.policy_blocks == 2
+
+    # Shared verified-success predicate agrees across metrics and episodes.
+    assert is_verified_success("SUCCESS", True) is True
+    assert is_verified_success("SUCCESS", False) is False
+    assert is_verified_success("SUCCESS", None) is False
+    assert is_verified_success("FAILED", True) is False
+    assert _classify_outcome({"status": "SUCCESS", "check_pass": True}, [], []) == "verified_success"
+    assert _classify_outcome({"status": "SUCCESS", "check_pass": False}, [], []) == "agent_failure"
+
 
 
 

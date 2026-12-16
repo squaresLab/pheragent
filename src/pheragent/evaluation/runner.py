@@ -20,7 +20,14 @@ from ..deployment.runbook import generate_handover, repair_runbook
 from ..deployment.serialization import load_yaml
 from ..deployment.task import DeploymentTask
 from .external import check_external_binary, parse_external_variant, run_external_agent
-from .metrics import AggregateMetrics, RunMetrics, _false_positive, aggregate_runs, evaluate_run
+from .metrics import (
+    AggregateMetrics,
+    RunMetrics,
+    aggregate_runs,
+    evaluate_run,
+    is_false_positive,
+    is_verified_success,
+)
 from .reflexion import reflect_on_run
 from .replay import _run_shell, force_rmtree, load_run_task, replay_runbook, verify_checks
 from .report import render_aggregate, render_summary, write_evaluation
@@ -271,7 +278,7 @@ def run_suite(
                     )
                     break
                 if suite.reflexion:
-                    if metrics.status == "SUCCESS" and metrics.check_pass is True:
+                    if is_verified_success(metrics.status, metrics.check_pass):
                         break
                     if trial < active_trials:
                         with console.phase(f"Reflecting on trial {trial}"):
@@ -413,7 +420,7 @@ def _repair_failed_replay(
             "replay_exit_code": outcome.exit_code,
             "replay_duration_seconds": outcome.duration_seconds,
             "replay_error": outcome.error,
-            "false_positive": _false_positive(
+            "false_positive": is_false_positive(
                 metrics.status, metrics.check_pass, outcome.passed
             ),
             **usage_update,
