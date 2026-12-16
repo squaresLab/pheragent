@@ -399,14 +399,8 @@ class RunHistory:
         if not task.task.check:
             return []
         lines = ["", "# Final acceptance check"]
-        commands = (
-            [shlex.join(task.task.check)]
-            if len(task.task.check) > 1
-            and all(not any(ch.isspace() for ch in item) for item in task.task.check)
-            else task.task.check
-        )
         ctx = task.environment.context if task.environment.type == "kubernetes" else None
-        for check_cmd in commands:
+        for check_cmd in task.task.check:
             rendered = check_cmd
             if ctx:
                 rendered = re.sub(

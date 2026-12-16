@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class StrictModel(BaseModel):
@@ -48,6 +49,15 @@ class Budgets(StrictModel):
 class TaskGoal(StrictModel):
     objective: str = Field(min_length=1)
     check: list[str] = Field(default_factory=list)
+
+    @field_validator("check", mode="after")
+    @classmethod
+    def normalize_check(cls, value: list[str]) -> list[str]:
+        """Normalize legacy single-argv check lists (e.g. README form) into shell command strings."""
+        cleaned = [item.strip() for item in value if item and item.strip()]
+        if len(cleaned) > 1 and all(not any(ch.isspace() for ch in item) for item in cleaned):
+            return [shlex.join(cleaned)]
+        return cleaned
 
 
 class TaskInput(StrictModel):

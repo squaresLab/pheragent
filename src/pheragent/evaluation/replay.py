@@ -50,14 +50,8 @@ def verify_checks(task: DeploymentTask, cwd: Path, *, timeout: int = 120) -> Che
     """Run deterministic task.check commands outside the agent loop."""
     if not task.task.check:
         return CheckOutcome(passed=None, commands_run=0)
-    commands = (
-        [shlex.join(task.task.check)]
-        if len(task.task.check) > 1
-        and all(not any(ch.isspace() for ch in item) for item in task.task.check)
-        else task.task.check
-    )
     started = time.monotonic()
-    for index, command in enumerate(commands, start=1):
+    for index, command in enumerate(task.task.check, start=1):
         code, _err = _run_shell(command, cwd=cwd, env=os.environ, timeout=timeout)
         if code != 0:
             return CheckOutcome(
@@ -70,7 +64,7 @@ def verify_checks(task: DeploymentTask, cwd: Path, *, timeout: int = 120) -> Che
             )
     return CheckOutcome(
         passed=True,
-        commands_run=len(commands),
+        commands_run=len(task.task.check),
         exit_code=0,
         duration_seconds=round(time.monotonic() - started, 2),
     )

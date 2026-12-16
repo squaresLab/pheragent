@@ -1453,3 +1453,43 @@ def test_stream_command_truncates_with_20_80_head_tail_split(tmp_path: Path) -> 
     assert head_part == "H" * 20
     assert tail_part.endswith("T" * 80)
 
+
+def test_task_goal_normalizes_readme_argv_and_shell_checks_once(tmp_path: Path) -> None:
+    from pheragent.deployment.history import RunHistory
+    from pheragent.evaluation.replay import verify_checks
+
+    argv_task = DeploymentTask.model_validate(
+        {
+            "task": {
+                "objective": "Deploy demo",
+                "check": ["test", "-f", "ready.flag"],
+            },
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    assert argv_task.task.check == ["test -f ready.flag"]
+    footer = RunHistory.runbook_footer(argv_task)
+    assert '(cd "$WORKSPACE" && test -f ready.flag)' in footer
+
+    (tmp_path / "ready.flag").write_text("ok\n", encoding="utf-8")
+    outcome = verify_checks(argv_task, tmp_path)
+    assert outcome.passed is True
+    assert outcome.commands_run == 1
+
+    multi_task = DeploymentTask.model_validate(
+        {
+            "task": {
+                "objective": "Deploy demo",
+                "check": ["test -f ready.flag", "  ", "grep -qx ok ready.flag"],
+            },
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    assert multi_task.task.check == ["test -f ready.flag", "grep -qx ok ready.flag"]
+    multi_outcome = verify_checks(multi_task, tmp_path)
+    assert multi_outcome.passed is True
+    assert multi_outcome.commands_run == 2
+
+
