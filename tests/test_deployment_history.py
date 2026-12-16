@@ -1229,6 +1229,67 @@ def test_k8s_failing_pod_logs_captures_redacted_crashloop_logs(
     assert "supersecretpassword123" not in out
 
 
+def test_runbook_shared_draft_loop_handles_syntax_repair_and_config_env_in_both_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pheragent.deployment.llm import LLMClient
+    from pheragent.deployment.runbook import RunbookDraft, synthesize_runbook
+
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy demo"},
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+
+    for mode in ("session", "fallback"):
+        run_dir = tmp_path / mode
+        run_dir.mkdir()
+        history = RunHistory(run_dir)
+        if mode == "session":
+            history.append(
+                "model_request",
+                iteration=1,
+                model="gpt-5.6-terra",
+                instructions="Deploy demo.",
+                payload={"task": {"objective": "Deploy demo", "target": {"type": "shell"}}},
+            )
+            history.append(
+                "decision",
+                iteration=1,
+                value={"action": "finish", "reason": "ok", "deployed": True, "verification_events": []},
+            )
+            history.append("finish_result", iteration=1, result={"status": "finished", "deployed": True})
+
+        calls = 0
+
+        def _fake_complete(self, _model_cls, **_kw):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Broken shell syntax + config_env must NOT be written on failed validation.
+                return (
+                    RunbookDraft(script="if true; then\n  echo oops\n", config_env="BAD=1"),
+                    {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60, "requests": 1},
+                )
+            return (
+                RunbookDraft(script="echo ok", config_env="APP_PORT=8080"),
+                {"input_tokens": 60, "output_tokens": 12, "total_tokens": 72, "requests": 1},
+            )
+
+        monkeypatch.setattr(LLMClient, "complete", _fake_complete)
+        script = synthesize_runbook(run_dir, history, task, model="gpt-5.6-terra")
+        assert calls == 2
+        assert "echo ok" in script
+        assert (run_dir / "config.env.example").read_text(encoding="utf-8") == "APP_PORT=8080\n"
+        synth_events = [e for e in history.events() if e.get("event") == "runbook_synthesized"]
+        assert [e["mode"] for e in synth_events] == [mode, mode]
+        assert [e["syntax_ok"] for e in synth_events] == [False, True]
+
+
+
+
 
 def test_replay_diagnostics_captures_workspace_log_tails_on_failure(tmp_path: Path) -> None:
     from pheragent.evaluation.replay import replay_runbook

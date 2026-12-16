@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -243,6 +244,54 @@ def _fallback_payload(
     return payload
 
 
+def _run_draft_loop(
+    output: Path,
+    history: RunHistory,
+    task: DeploymentTask,
+    *,
+    model: str,
+    event_name: str,
+    mode: str,
+    trigger_error: str | None,
+    max_syntax_repairs: int,
+    fetch_draft: Callable[[int, str | None, str, str | None], tuple[RunbookDraft, dict[str, int]]],
+) -> str:
+    """Shared draft cleaning, assembly, static validation, logging, and config-file writing."""
+    assembled = ""
+    prev_body: str | None = None
+    prev_config_env = ""
+    static_error: str | None = None
+    for attempt in range(max_syntax_repairs + 1):
+        draft, usage = fetch_draft(attempt, prev_body, prev_config_env, static_error)
+        body = _clean_script(draft.script)
+        config_env = _clean_text(draft.config_env)
+        assembled = _assemble_runbook(history, task, body)
+        static_error = _validate_static(assembled, body, config_env)
+        history.append(
+            event_name,
+            model=model,
+            attempt=attempt + 1,
+            mode=mode,
+            script=body,
+            **({"config_env": config_env} if config_env else {}),
+            syntax_ok=static_error is None,
+            **(
+                {"trigger_error": redact_secrets(trigger_error)}
+                if trigger_error and attempt == 0
+                else {}
+            ),
+            **({"syntax_error": static_error} if static_error else {}),
+            usage=usage,
+        )
+        if static_error is None or attempt == max_syntax_repairs:
+            if static_error is None:
+                _write_config_env(output, config_env)
+            return assembled
+        prev_body = body
+        prev_config_env = config_env
+    return assembled
+
+
 def _draft_via_continuation(
     output: Path,
     history: RunHistory,
@@ -260,43 +309,28 @@ def _draft_via_continuation(
     if trigger_error:
         thread.append({"role": "user", "content": _repair_prompt(trigger_error)})
 
-    assembled = ""
-    for attempt in range(max_syntax_repairs + 1):
-        draft, usage = client.complete(
-            RunbookDraft,
-            system_prompt=system_prompt,
-            messages=thread,
-        )
-        body = _clean_script(draft.script)
-        config_env = _clean_text(draft.config_env)
-        assembled = _assemble_runbook(history, task, body)
-        static_error = _validate_static(assembled, body, config_env)
-        history.append(
-            event_name,
-            model=model,
-            attempt=attempt + 1,
-            mode="session",
-            script=body,
-            **({"config_env": config_env} if config_env else {}),
-            syntax_ok=static_error is None,
-            **(
-                {"trigger_error": redact_secrets(trigger_error)}
-                if trigger_error and attempt == 0
-                else {}
-            ),
-            **({"syntax_error": static_error} if static_error else {}),
-            usage=usage,
-        )
-        if static_error is None or attempt == max_syntax_repairs:
-            if static_error is None:
-                _write_config_env(output, config_env)
-            return assembled
-        draft_obj: dict[str, str] = {"script": body}
-        if config_env:
-            draft_obj["config_env"] = config_env
-        thread.append({"role": "assistant", "content": json.dumps(draft_obj, ensure_ascii=False)})
-        thread.append({"role": "user", "content": _repair_prompt(static_error)})
-    return assembled
+    def _fetch(
+        attempt: int, prev_body: str | None, prev_config_env: str, static_error: str | None
+    ) -> tuple[RunbookDraft, dict[str, int]]:
+        if attempt > 0 and prev_body is not None and static_error is not None:
+            draft_obj: dict[str, str] = {"script": prev_body}
+            if prev_config_env:
+                draft_obj["config_env"] = prev_config_env
+            thread.append({"role": "assistant", "content": json.dumps(draft_obj, ensure_ascii=False)})
+            thread.append({"role": "user", "content": _repair_prompt(static_error)})
+        return client.complete(RunbookDraft, system_prompt=system_prompt, messages=thread)
+
+    return _run_draft_loop(
+        output,
+        history,
+        task,
+        model=model,
+        event_name=event_name,
+        mode="session",
+        trigger_error=trigger_error,
+        max_syntax_repairs=max_syntax_repairs,
+        fetch_draft=_fetch,
+    )
 
 
 def _draft_via_fallback(
@@ -318,44 +352,28 @@ def _draft_via_fallback(
         previous_script=previous_script,
         validation_error=validation_error,
     )
-    current_payload = dict(base)
-    assembled = ""
-    for attempt in range(max_syntax_repairs + 1):
-        draft, usage = client.complete(
-            RunbookDraft,
-            instructions=_FALLBACK_INSTRUCTIONS,
-            payload=current_payload,
+
+    def _fetch(
+        attempt: int, prev_body: str | None, _prev_config_env: str, static_error: str | None
+    ) -> tuple[RunbookDraft, dict[str, int]]:
+        payload = (
+            {**base, "previous_script": prev_body, "validation_error": static_error}
+            if attempt > 0 and prev_body is not None and static_error is not None
+            else dict(base)
         )
-        body = _clean_script(draft.script)
-        config_env = _clean_text(draft.config_env)
-        assembled = _assemble_runbook(history, task, body)
-        static_error = _validate_static(assembled, body, config_env)
-        history.append(
-            event_name,
-            model=model,
-            attempt=attempt + 1,
-            mode="fallback",
-            script=body,
-            **({"config_env": config_env} if config_env else {}),
-            syntax_ok=static_error is None,
-            **(
-                {"trigger_error": redact_secrets(validation_error)}
-                if validation_error and attempt == 0
-                else {}
-            ),
-            **({"syntax_error": static_error} if static_error else {}),
-            usage=usage,
-        )
-        if static_error is None or attempt == max_syntax_repairs:
-            if static_error is None:
-                _write_config_env(output, config_env)
-            return assembled
-        current_payload = {
-            **base,
-            "previous_script": body,
-            "validation_error": static_error,
-        }
-    return assembled
+        return client.complete(RunbookDraft, instructions=_FALLBACK_INSTRUCTIONS, payload=payload)
+
+    return _run_draft_loop(
+        output,
+        history,
+        task,
+        model=model,
+        event_name=event_name,
+        mode="fallback",
+        trigger_error=validation_error,
+        max_syntax_repairs=max_syntax_repairs,
+        fetch_draft=_fetch,
+    )
 
 
 def synthesize_runbook(
