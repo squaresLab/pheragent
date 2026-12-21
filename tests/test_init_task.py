@@ -126,6 +126,7 @@ def test_draft_and_critique_task_tightens_checks_and_validates_posix_syntax(
 def test_run_init_command_supports_revision_and_save(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     repo = tmp_path / "svc"
     repo.mkdir()
     (repo / "README.md").write_text("# Svc\n", encoding="utf-8")
@@ -217,6 +218,7 @@ def test_probe_clean_target_and_init_test_action(
     assert "check #1 exited 1" in detail
 
     # In `pheragent init`, [t] flags vacuous check and feeds probe warning into [r] revise.
+    monkeypatch.chdir(tmp_path)
     out_file = tmp_path / "task.yaml"
     monkeypatch.setattr(init_task, "check_credentials", lambda _m: None)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
@@ -287,3 +289,100 @@ def test_deploy_preflight_warns_and_aborts_when_check_already_passes(tmp_path: P
     assert report["status"] == "ABORTED"
     assert report["preflight_passed"] is True
     assert called["decide"] == 0
+
+
+def test_critic_model_flag_and_default_init_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    repo = tmp_path / "demo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    out_file = tmp_path / "openemr-task.yaml"
+
+    checked_models: list[str] = []
+    monkeypatch.setattr(init_task, "check_credentials", checked_models.append)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+
+    seen_models: list[str] = []
+
+    class _FakeLLMClient:
+        def __init__(self, model: str):
+            self.model = model
+
+        def complete(self, schema, **_kwargs):
+            seen_models.append(self.model)
+            if schema is init_task.TaskDraft:
+                return (
+                    init_task.TaskDraft(
+                        task=DeploymentTask.model_validate(
+                            {
+                                "task": {
+                                    "objective": "Deploy demo",
+                                    "check": ["curl -sS -o /dev/null http://localhost:8080/"],
+                                },
+                                "sources": {"repositories": [str(repo)]},
+                                "environment": {"type": "shell"},
+                            }
+                        ),
+                        notes=["Initial draft"],
+                    ),
+                    {"total_tokens": 100},
+                )
+            return (
+                init_task.TaskCritique(
+                    issues=["Replaced weak -o /dev/null check"],
+                    revised_task=DeploymentTask.model_validate(
+                        {
+                            "task": {
+                                "objective": "Deploy demo",
+                                "check": [
+                                    "curl -fsS http://localhost:8080/health | grep -q ok"
+                                ],
+                            },
+                            "sources": {"repositories": [str(repo)]},
+                            "environment": {"type": "shell"},
+                        }
+                    ),
+                ),
+                {"total_tokens": 120},
+            )
+
+    monkeypatch.setattr(init_task, "LLMClient", _FakeLLMClient)
+
+    args = _build_parser().parse_args(
+        [
+            "init",
+            "--repo",
+            str(repo),
+            "--target",
+            "shell",
+            "--objective",
+            "Deploy demo",
+            "--model",
+            "gpt-5.6-terra",
+            "--critic-model",
+            "claude-sonnet-4-6",
+            "--output",
+            str(out_file),
+            "--yes",
+        ]
+    )
+    assert init_task.run_init_command(args) == 0
+    assert checked_models == ["gpt-5.6-terra", "claude-sonnet-4-6"]
+    assert seen_models == ["gpt-5.6-terra", "claude-sonnet-4-6"]
+
+    history_dirs = list((tmp_path / ".pheragent/init-runs").iterdir())
+    assert len(history_dirs) == 1
+    hdir = history_dirs[0]
+    assert hdir.name.endswith("-openemr-task")
+    assert "-o /dev/null" in (hdir / "r1-draft.yaml").read_text(encoding="utf-8")
+    assert "grep -q ok" in (hdir / "r1-critic.yaml").read_text(encoding="utf-8")
+    assert (hdir / "final.yaml").is_file()
+    review = json.loads((hdir / "r1-review.json").read_text(encoding="utf-8"))
+    assert review["drafter_model"] == "gpt-5.6-terra"
+    assert review["critic_model"] == "claude-sonnet-4-6"
+    assert review["critic_issues"] == ["Replaced weak -o /dev/null check"]
+    assert review["usage"] == {"drafter": {"total_tokens": 100}, "critic": {"total_tokens": 120}}

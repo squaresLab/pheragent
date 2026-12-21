@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -16,7 +18,7 @@ from pydantic import BaseModel, Field, ValidationError
 from .console import console
 from .llm import LLMClient, LLMError, check_credentials
 from .runtime import probe_clean_target
-from .serialization import write_yaml
+from .serialization import write_json, write_yaml
 from .sources import DeploymentSources
 from .task import DeploymentTask
 
@@ -191,6 +193,12 @@ def validate_checks_syntax(task: DeploymentTask) -> list[str]:
     return errors
 
 
+def _init_history_dir(output: Path) -> Path:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", output.stem).strip("-") or "task"
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    return Path(".pheragent/init-runs") / f"{stamp}-{slug}"
+
+
 def draft_and_critique_task(
     *,
     repos: list[str],
@@ -200,11 +208,16 @@ def draft_and_critique_task(
     objective: str,
     repo_context: str,
     model: str,
+    critic_model: str | None = None,
     feedback: str | None = None,
     previous_task: DeploymentTask | None = None,
+    history_dir: Path | None = None,
+    round_number: int = 1,
 ) -> tuple[DeploymentTask, list[str], list[str]]:
     """Run one Drafter call followed by one independent Critic pass and POSIX check validation."""
-    client = LLMClient(model=model)
+    active_critic_model = critic_model or model
+    drafter = LLMClient(model=model)
+    critic = drafter if active_critic_model == model else LLMClient(model=active_critic_model)
     draft_payload: dict = {
         "repositories": repos,
         "target": {"type": target_type, **({"context": context} if context else {})},
@@ -216,12 +229,12 @@ def draft_and_critique_task(
         draft_payload["previous_task"] = previous_task.model_dump(mode="json", exclude_none=True)
         draft_payload["operator_feedback"] = feedback
 
-    draft, _ = client.complete(
+    draft, drafter_usage = drafter.complete(
         TaskDraft,
         instructions=_DRAFTER_INSTRUCTIONS,
         payload=draft_payload,
     )
-    critique, _ = client.complete(
+    critique, critic_usage = critic.complete(
         TaskCritique,
         instructions=_CRITIC_INSTRUCTIONS,
         payload={
@@ -234,7 +247,30 @@ def draft_and_critique_task(
         },
     )
     final_task = critique.revised_task
-    issues = [*critique.issues, *validate_checks_syntax(final_task)]
+    syntax_errors = validate_checks_syntax(final_task)
+    issues = [*critique.issues, *syntax_errors]
+    if history_dir is not None:
+        history_dir.mkdir(parents=True, exist_ok=True)
+        prefix = f"r{round_number}"
+        (history_dir / f"{prefix}-draft.yaml").write_text(
+            _render_task_yaml(draft.task), encoding="utf-8"
+        )
+        (history_dir / f"{prefix}-critic.yaml").write_text(
+            _render_task_yaml(final_task), encoding="utf-8"
+        )
+        write_json(
+            history_dir / f"{prefix}-review.json",
+            {
+                "round": round_number,
+                "drafter_model": model,
+                "critic_model": active_critic_model,
+                "feedback": feedback,
+                "drafter_notes": draft.notes,
+                "critic_issues": critique.issues,
+                "syntax_errors": syntax_errors,
+                "usage": {"drafter": drafter_usage, "critic": critic_usage},
+            },
+        )
     return final_task, issues, draft.notes
 
 
@@ -342,12 +378,20 @@ def add_init_parser(subparsers) -> None:
     init_cmd.add_argument("--objective", default=None, help="Short plain-English deployment goal.")
     init_cmd.add_argument("--output", type=Path, default=None, help="Path to write task.yaml.")
     init_cmd.add_argument("--model", default="gpt-5.6-terra")
+    init_cmd.add_argument(
+        "--critic-model",
+        default=None,
+        help="Optional separate model for the Critic review pass (defaults to --model).",
+    )
     init_cmd.add_argument("--yes", action="store_true", help="Save drafted task.yaml without review prompt.")
 
 
 def run_init_command(args: argparse.Namespace) -> int:
+    critic_model = getattr(args, "critic_model", None) or args.model
     try:
         check_credentials(args.model)
+        if critic_model != args.model:
+            check_credentials(critic_model)
     except LLMError as exc:
         print(f"init error: {exc}", file=sys.stderr)
         return 2
@@ -365,11 +409,20 @@ def run_init_command(args: argparse.Namespace) -> int:
     for warn in warnings:
         print(f"warning: {warn}", file=sys.stderr)
 
+    output: Path = intake["output"]
+    history_dir = _init_history_dir(output)
     feedback: str | None = None
     current_task: DeploymentTask | None = None
+    round_number = 0
+    phase_label = (
+        f"Drafting ({args.model}) & reviewing ({critic_model})"
+        if critic_model != args.model
+        else f"Drafting & reviewing task.yaml ({args.model})"
+    )
     while True:
+        round_number += 1
         try:
-            with console.phase(f"Drafting & reviewing task.yaml ({args.model})"):
+            with console.phase(phase_label):
                 current_task, issues, notes = draft_and_critique_task(
                     repos=intake["repos"],
                     target_type=intake["target_type"],
@@ -378,8 +431,11 @@ def run_init_command(args: argparse.Namespace) -> int:
                     objective=intake["objective"],
                     repo_context=repo_context,
                     model=args.model,
+                    critic_model=critic_model,
                     feedback=feedback,
                     previous_task=current_task,
+                    history_dir=history_dir,
+                    round_number=round_number,
                 )
         except (LLMError, ValidationError) as exc:
             print(f"init error: {exc}", file=sys.stderr)
@@ -462,13 +518,15 @@ def run_init_command(args: argparse.Namespace) -> int:
         if feedback is None:
             break
 
-    output: Path = intake["output"]
     data = current_task.model_dump(mode="json", exclude_none=True)
     if not data.get("inputs"):
         data.pop("inputs", None)
     if not data.get("sources", {}).get("documentation"):
         data.get("sources", {}).pop("documentation", None)
     write_yaml(output, data)
-    print(f"Saved: {output.resolve()}")
-    print(f"Next:  pheragent deploy {output} --execute")
+    history_dir.mkdir(parents=True, exist_ok=True)
+    write_yaml(history_dir / "final.yaml", data)
+    print(f"Saved:   {output.resolve()}")
+    print(f"History: {history_dir.resolve()}")
+    print(f"Next:    pheragent deploy {output} --execute")
     return 0
