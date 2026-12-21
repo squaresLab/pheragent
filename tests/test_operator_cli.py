@@ -412,3 +412,60 @@ def test_task_environment_and_verify_checks_share_inputs_and_config_env(tmp_path
     outcome = replay_runbook(run_dir, task, config_env=staging_env)
     assert outcome.passed is True
     assert marker.read_text(encoding="utf-8") == "9090"
+
+
+def test_structural_risk_avoids_label_and_heredoc_false_positives() -> None:
+    from pheragent.deployment.runtime import classify_command
+    from pheragent.deployment.task import DeploymentTask
+
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy OpenEMR"},
+            "sources": {"repositories": ["."]},
+            "environment": {"type": "shell"},
+        }
+    )
+
+    # Docker Compose label containing "service" must NOT trigger host-level approval.
+    assert (
+        classify_command(
+            [
+                "sh",
+                "-c",
+                "set -eu; mysql_id=$(docker ps --filter 'label=com.docker.compose.service=mysql' "
+                "--format '{{.ID}}'); docker exec \"$mysql_id\" mariadb -Nse 'SELECT 1'",
+            ],
+            task,
+        )
+        == "allowed"
+    )
+    # Heredoc YAML payload containing "!reset" must NOT trigger destructive approval.
+    assert (
+        classify_command(
+            [
+                "sh",
+                "-c",
+                "cat > docker-compose.local.yml <<'EOF'\nservices:\n  app:\n    ports: !reset\n"
+                "      - '8088:80'\nEOF",
+            ],
+            task,
+        )
+        == "allowed"
+    )
+
+    # Real dangerous / boundary-crossing commands MUST still trigger high_risk_approval.
+    assert classify_command(
+        ["sh", "-c", "echo hi && sudo systemctl restart nginx"], task
+    ).startswith("high_risk_approval: host-level change")
+    assert classify_command(["sh", "-c", "service nginx restart"], task).startswith(
+        "high_risk_approval: host-level change"
+    )
+    assert classify_command(["nohup", "rm", "-rf", "/tmp/demo"], task).startswith(
+        "high_risk_approval: potentially destructive"
+    )
+    assert classify_command(["kubectl", "delete", "ns", "prod"], task).startswith(
+        "high_risk_approval: potentially destructive"
+    )
+    assert classify_command(
+        ["sh", "-c", "cat > /etc/nginx/app.conf <<'EOF'\nserver {}\nEOF"], task
+    ).startswith("high_risk_approval: host-level change")

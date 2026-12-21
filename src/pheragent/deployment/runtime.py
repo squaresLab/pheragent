@@ -449,17 +449,9 @@ def _read_only(command: list[str]) -> bool:
     return bool(words and words[0] in _READ_VERBS)
 
 
-def _risk(command: list[str]) -> str | None:
-    executable = Path(command[0]).name.casefold()
-    tokens = {
-        token.replace("_", "-")
-        for token in re.findall(r"[a-z0-9_-]+", " ".join(command).casefold())
-    }
-    if tokens & _DESTRUCTIVE:
-        return "potentially destructive operation"
-    if tokens & {"dns", "expose", "ingress", "loadbalancer", "nodeport", "public"}:
-        return "public endpoint change"
-    host_commands = {
+_PUBLIC_TOKENS = frozenset({"dns", "expose", "ingress", "loadbalancer", "nodeport", "public"})
+_HOST_COMMANDS = frozenset(
+    {
         "sudo",
         "apt",
         "apt-get",
@@ -470,19 +462,138 @@ def _risk(command: list[str]) -> str | None:
         "systemctl",
         "service",
     }
-    if executable in host_commands or tokens & host_commands:
+)
+_CLOUD_COMMANDS = frozenset({"aws", "az", "gcloud", "terraform"})
+_FILE_COMMANDS = frozenset(
+    {"chmod", "chown", "cp", "install", "ln", "mkdir", "mv", "sed", "tee", "touch"}
+)
+_SHELL_KEYWORDS = frozenset(
+    {
+        "if",
+        "then",
+        "else",
+        "elif",
+        "fi",
+        "do",
+        "done",
+        "for",
+        "while",
+        "until",
+        "in",
+        "time",
+        "!",
+        "{",
+        "}",
+    }
+)
+
+
+def _strip_heredocs(script: str) -> str:
+    """Remove heredoc payload bodies so written file data is not scanned as shell commands."""
+    kept: list[str] = []
+    delimiter: str | None = None
+    strip_tabs = False
+    for line in script.splitlines():
+        if delimiter is not None:
+            candidate = line.lstrip("\t") if strip_tabs else line
+            if candidate == delimiter:
+                delimiter = None
+            continue
+        kept.append(line)
+        match = re.search(r"<<(-)?\s*['\"]?([A-Za-z_][A-Za-z0-9_-]*)['\"]?", line)
+        if match:
+            strip_tabs = bool(match.group(1))
+            delimiter = match.group(2)
+    return "\n".join(kept)
+
+
+def _split_shell_commands(script: str) -> list[list[str]]:
+    """Split a `sh -c` snippet into simple command argv lists with heredoc bodies stripped."""
+    cleaned = _strip_heredocs(script)
+    commands: list[list[str]] = []
+    for raw in re.split(r"(?:&&|\|\||[;\n|`]|\$\()", cleaned):
+        segment = raw.strip().rstrip(")")
+        if not segment or segment.startswith("#"):
+            continue
+        try:
+            parts = shlex.split(segment)
+        except ValueError:
+            parts = segment.split()
+        idx = 0
+        while idx < len(parts):
+            tok = parts[idx]
+            if tok in _SHELL_KEYWORDS or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+                idx += 1
+                continue
+            break
+        if idx < len(parts):
+            commands.append(parts[idx:])
+    return commands
+
+
+def _unwrap_command(command: list[str]) -> list[str]:
+    """Strip transparent command wrappers (nohup, env, timeout, command, exec)."""
+    parts = list(command)
+    while parts:
+        head = Path(parts[0]).name.casefold()
+        if head in {"nohup", "command", "builtin", "exec"}:
+            parts = parts[1:]
+            continue
+        if head == "env":
+            idx = 1
+            while idx < len(parts) and (
+                parts[idx].startswith("-") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", parts[idx])
+            ):
+                idx += 1
+            parts = parts[idx:]
+            continue
+        if head == "timeout":
+            idx = 1
+            while idx < len(parts) and parts[idx].startswith("-"):
+                idx += 1
+            parts = parts[idx + 1 :] if idx < len(parts) else []
+            continue
+        break
+    return parts
+
+
+def _single_command_risk(command: list[str]) -> str | None:
+    unwrapped = _unwrap_command(command)
+    if not unwrapped:
+        return None
+    executable = Path(unwrapped[0]).name.casefold()
+    args = unwrapped[1:]
+    subcommands = [
+        word
+        for word in _subcommand_words(args)
+        if "=" not in word and "/" not in word and ":" not in word
+    ]
+    if executable in _DESTRUCTIVE or any(word in _DESTRUCTIVE for word in subcommands[:3]):
+        return "potentially destructive operation"
+    if executable in _PUBLIC_TOKENS or (set(subcommands) & _PUBLIC_TOKENS):
+        return "public endpoint change"
+    if executable in _HOST_COMMANDS:
         return "host-level change"
-    cloud_commands = {"aws", "az", "gcloud", "terraform"}
-    if executable in cloud_commands or tokens & cloud_commands:
+    if executable in _CLOUD_COMMANDS:
         return "cloud or infrastructure change"
     system_path = any(
         part.startswith(("/boot/", "/dev/", "/etc/", "/opt/", "/usr/", "/var/"))
-        for part in command[1:]
+        for part in args
     )
-    file_commands = {"chmod", "chown", "cp", "install", "ln", "mkdir", "mv", "sed", "tee", "touch"}
-    if executable in file_commands and system_path:
+    if (executable in _FILE_COMMANDS or any(p in {">", ">>"} for p in args)) and system_path:
         return "host-level change"
     return None
+
+
+def _risk(command: list[str]) -> str | None:
+    executable = Path(command[0]).name.casefold()
+    if executable in {"sh", "bash"} and len(command) >= 3 and command[1] == "-c":
+        for sub_cmd in _split_shell_commands(command[2]):
+            risk = _single_command_risk(sub_cmd)
+            if risk is not None:
+                return risk
+        return None
+    return _single_command_risk(command)
 
 
 def _exposes_secret(command: list[str]) -> bool:
