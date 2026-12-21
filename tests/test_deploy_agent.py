@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from pheragent.deployment.agent import run_deployment_agent
+from pheragent.deployment.components import resolve_components
 from pheragent.deployment.llm import LLMClient, LLMError
 from pheragent.deployment.runtime import _stream_command, classify_command, execute_command
 from pheragent.deployment.sources import SourceWorkspace, _source_names
@@ -39,6 +40,10 @@ def _task(
             }
         )
     )
+
+
+def _legacy_components():
+    return resolve_components(["plan", "recent_history:10", "repeat_guard:3", "budget"])
 
 
 def _decision(action: str, reason: str, **values) -> Decision:
@@ -247,7 +252,9 @@ def test_shell_can_edit_the_plan_and_the_change_is_recorded(tmp_path: Path) -> N
         assert payload["plan"]["content"] == verified_plan
         return _decision("finish", "plan updated"), {}
 
-    run_deployment_agent(task, output, execute=True, decide=decide)
+    run_deployment_agent(
+        task, output, execute=True, decide=decide, harness_components=_legacy_components()
+    )
     events = [json.loads(line) for line in (output / "events.jsonl").read_text().splitlines()]
     assert [
         (event["source"], event["content"]) for event in events if event["event"] == "plan_updated"
@@ -519,7 +526,9 @@ def test_agent_deploys_verifies_and_records_a_component(tmp_path: Path) -> None:
             verification_events=[check_seq],
         ), {"requests": 1}
 
-    report = run_deployment_agent(task, output, execute=True, decide=decide)
+    report = run_deployment_agent(
+        task, output, execute=True, decide=decide, harness_components=_legacy_components()
+    )
 
     assert report["status"] == "SUCCESS"
     assert "mutating_actions" not in report
@@ -583,7 +592,9 @@ def test_runbook_replays_a_recorded_repair_from_clean_sources(tmp_path: Path) ->
             verification_events=[check_seq],
         ), {}
 
-    report = run_deployment_agent(task, output, execute=True, decide=decide)
+    report = run_deployment_agent(
+        task, output, execute=True, decide=decide, harness_components=_legacy_components()
+    )
     assert report["status"] == "SUCCESS"
     runbook = (output / "runbook.sh").read_text()
     assert runbook.index("sed -i") < runbook.index("./install.sh") < runbook.index("test -f ready")
@@ -612,6 +623,7 @@ def test_agent_resumes_from_plan_and_recent_history(tmp_path: Path) -> None:
         task,
         output,
         execute=True,
+        harness_components=_legacy_components(),
         decide=lambda _payload, _iteration: (
             _decision(
                 "shell",
@@ -660,7 +672,14 @@ def test_agent_resumes_from_plan_and_recent_history(tmp_path: Path) -> None:
             verification_events=[check_seq],
         ), {}
 
-    report = run_deployment_agent(task, output, execute=True, resume=True, decide=resume)
+    report = run_deployment_agent(
+        task,
+        output,
+        execute=True,
+        resume=True,
+        decide=resume,
+        harness_components=_legacy_components(),
+    )
 
     assert report["status"] == "SUCCESS"
     assert report["cycles"] == 4
@@ -687,7 +706,9 @@ def test_repeat_detection_uses_command_result_not_reason(tmp_path: Path) -> None
             working_directory="source",
         ), {}
 
-    run_deployment_agent(task, output, execute=True, decide=decide)
+    run_deployment_agent(
+        task, output, execute=True, decide=decide, harness_components=_legacy_components()
+    )
     assert seen_repeat_limit
 
 
@@ -828,7 +849,13 @@ def test_prompt_blocks_are_self_contained_without_cross_references() -> None:
     assert "plan.md" not in budget_text
     assert "recent history" not in budget_text
 
-    full = build_instructions(_BASE_INSTRUCTIONS, default_components())
+    lean_default = default_components()
+    assert [c.name for c in lean_default] == ["repeat_guard:3", "budget"]
+    default_prompt = build_instructions(_BASE_INSTRUCTIONS, lean_default)
+    assert "plan.md" not in default_prompt
+    assert "With 1 request left" in default_prompt
+
+    full = build_instructions(_BASE_INSTRUCTIONS, _legacy_components())
     assert "plan.md" in full
     assert "With 1 request left" in full
 
@@ -915,7 +942,9 @@ def test_deployed_finish_requires_nonempty_verification_events(tmp_path: Path) -
             verification_events=[check_seq],
         ), {}
 
-    report = run_deployment_agent(task, output, execute=True, decide=decide)
+    report = run_deployment_agent(
+        task, output, execute=True, decide=decide, harness_components=_legacy_components()
+    )
 
     assert finish_results[0]["status"] == "finish_rejected"
     assert report["status"] == "SUCCESS"

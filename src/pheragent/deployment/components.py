@@ -217,10 +217,8 @@ class InsightsComponent(HarnessComponent):
 
 
 def default_components() -> tuple[HarnessComponent, ...]:
-    """Return a fresh tuple of the default HerAgent harness components."""
+    """Return a fresh tuple of the default lean KV-cached HerAgent harness components."""
     return (
-        PlanComponent(),
-        RecentHistoryComponent(limit=10),
         RepeatGuardComponent(limit=3),
         BudgetComponent(),
     )
