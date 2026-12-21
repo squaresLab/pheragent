@@ -357,3 +357,58 @@ def test_cli_parser_and_paused_exit_code(
     out = capsys.readouterr().out
     assert "Resume: pheragent deploy" in out
     assert "--step --resume" in out
+
+
+def test_task_environment_and_verify_checks_share_inputs_and_config_env(tmp_path: Path) -> None:
+    from pheragent.deployment.interaction import task_environment
+    from pheragent.deployment.task import DeploymentTask
+    from pheragent.evaluation.replay import replay_runbook, verify_checks
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task = DeploymentTask.model_validate(
+        {
+            "task": {
+                "objective": "Verify parameterized check",
+                "check": ['test "${host_port:-}" = "$EXPECTED_PORT"'],
+            },
+            "sources": {"repositories": [str(repo)]},
+            "environment": {"type": "shell"},
+            "inputs": {"host_port": {"value": "8088"}},
+        }
+    )
+
+    # Default task input flows into task_environment and verify_checks.
+    env, _, input_keys = task_environment(task, base_env={})
+    assert env["host_port"] == "8088"
+    assert input_keys == ("host_port",)
+
+    staging_env = tmp_path / "staging.env"
+    staging_env.write_text("host_port=9090\nEXPECTED_PORT=9090\n", encoding="utf-8")
+
+    # config_env overrides task.inputs cleanly in both task_environment and verify_checks.
+    override_env, _, _ = task_environment(task, config_env=staging_env, base_env={})
+    assert override_env["host_port"] == "9090"
+    assert verify_checks(task, tmp_path, config_env=staging_env).passed is True
+
+    # replay_runbook passes config_env into both runbook.sh and post-replay verify_checks.
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    marker = tmp_path / "replayed-port.txt"
+    runbook = run_dir / "runbook.sh"
+    runbook.write_text(
+        "\n".join(
+            [
+                "#!/bin/sh",
+                "set -eu",
+                'if [ -n "${1:-}" ] && [ -r "$1" ]; then . "$1"; fi',
+                f'printf "%s" "${{host_port:-unset}}" > {marker}',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    runbook.chmod(0o755)
+    outcome = replay_runbook(run_dir, task, config_env=staging_env)
+    assert outcome.passed is True
+    assert marker.read_text(encoding="utf-8") == "9090"

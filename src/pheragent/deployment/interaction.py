@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from getpass import getpass
 from pathlib import Path
 
+from ..env import parse_env_file
 from .task import Decision, DeploymentTask, InputRequest, TaskInput
 
 InputProvider = Callable[[DeploymentTask, dict, Decision], list[str]]
@@ -59,6 +60,37 @@ def resolved_input_env(
     return env_vars, tuple(dict.fromkeys(ro_files))
 
 
+def task_environment(
+    task: DeploymentTask,
+    *,
+    base: Path | None = None,
+    config_env: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], tuple[Path, ...], tuple[str, ...]]:
+    """Build the canonical shell environment shared by agent commands, runbooks, and checks.
+
+    Precedence (lowest to highest):
+      1. base_env (defaults to os.environ)
+      2. task.environment.kubeconfig (KUBECONFIG) and context (KUBE_CONTEXT)
+      3. resolved_input_env(task, base) (declared task.inputs)
+      4. config_env file overrides (e.g. staging.env)
+      5. extra_env caller overrides
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    if task.environment.kubeconfig:
+        env["KUBECONFIG"] = str(task.environment.kubeconfig.resolve())
+    if task.environment.type == "kubernetes" and task.environment.context:
+        env.setdefault("KUBE_CONTEXT", task.environment.context)
+    input_env, ro_files = resolved_input_env(task, base)
+    env.update(input_env)
+    if config_env is not None:
+        env.update(parse_env_file(config_env))
+    if extra_env:
+        env.update(extra_env)
+    return env, ro_files, tuple(input_env)
+
+
 def input_feedback_values(task: DeploymentTask, names: list[str]) -> dict[str, str]:
     """Return safe agent-facing values/references for newly provided inputs (never raw secrets)."""
     values: dict[str, str] = {}
@@ -95,7 +127,11 @@ def _record_value(
 ) -> bool:
     name = request.name
     configured = task.inputs.get(name)
-    sensitive = request.sensitive or request.kind == "secret" or bool(configured and configured.sensitive)
+    sensitive = (
+        request.sensitive
+        or request.kind == "secret"
+        or bool(configured and configured.sensitive)
+    )
     if request.kind == "file":
         candidate = Path(raw_value).expanduser()
         if not candidate.is_file():

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from ..deployment.interaction import task_environment
 from ..deployment.redaction import redact_secrets
 from ..deployment.task import DeploymentTask
 
@@ -46,13 +47,21 @@ def load_run_task(run_dir: Path) -> DeploymentTask | None:
     return DeploymentTask.model_validate(raw)
 
 
-def verify_checks(task: DeploymentTask, cwd: Path, *, timeout: int = 120) -> CheckOutcome:
+def verify_checks(
+    task: DeploymentTask,
+    cwd: Path,
+    *,
+    timeout: int = 120,
+    task_base: Path | None = None,
+    config_env: Path | None = None,
+) -> CheckOutcome:
     """Run deterministic task.check commands outside the agent loop."""
     if not task.task.check:
         return CheckOutcome(passed=None, commands_run=0)
+    env, _, _ = task_environment(task, base=task_base, config_env=config_env)
     started = time.monotonic()
     for index, command in enumerate(task.task.check, start=1):
-        code, _err = _run_shell(command, cwd=cwd, env=os.environ, timeout=timeout)
+        code, _err = _run_shell(command, cwd=cwd, env=env, timeout=timeout)
         if code != 0:
             return CheckOutcome(
                 passed=False,
@@ -78,6 +87,7 @@ def replay_runbook(
     teardown: str | None = None,
     timeout: int = 600,
     source_base: Path | None = None,
+    config_env: Path | None = None,
 ) -> ReplayOutcome:
     """Replay runbook.sh into a fresh RUNBOOK_WORKSPACE with zero LLM calls."""
     run_dir = run_dir.resolve()
@@ -110,10 +120,17 @@ def replay_runbook(
     workspace = Path(tempfile.mkdtemp(prefix="pheragent-replay-"))
     try:
         _seed_local_sources(run_dir, workspace, source_base=source_base)
-        env = {**os.environ, "RUNBOOK_WORKSPACE": str(workspace), "RUNBOOK_AUTO_APPROVE": "1"}
-        code, err = _run_shell(
-            f"sh {shlex.quote(str(runbook))}", cwd=workspace, env=env, timeout=timeout
-        )
+        extra = {"RUNBOOK_WORKSPACE": str(workspace), "RUNBOOK_AUTO_APPROVE": "1"}
+        if task is not None:
+            env, _, _ = task_environment(
+                task, base=source_base, config_env=config_env, extra_env=extra
+            )
+        else:
+            env = {**os.environ, **extra}
+        replay_cmd = f"sh {shlex.quote(str(runbook))}"
+        if config_env is not None:
+            replay_cmd += f" {shlex.quote(str(config_env.resolve()))}"
+        code, err = _run_shell(replay_cmd, cwd=workspace, env=env, timeout=timeout)
         if code != 0:
             diag = _replay_diagnostics(
                 task, runbook.read_text(encoding="utf-8", errors="replace"), workspace=workspace
@@ -125,7 +142,17 @@ def replay_runbook(
                 duration_seconds=round(time.monotonic() - started, 2),
                 error=f"{base_err}\n{diag}".strip() if diag else base_err,
             )
-        check = verify_checks(task, workspace, timeout=timeout) if task else None
+        check = (
+            verify_checks(
+                task,
+                workspace,
+                timeout=timeout,
+                task_base=source_base,
+                config_env=config_env,
+            )
+            if task
+            else None
+        )
         passed = check.passed is not False if check else True
         error = None
         if not passed and check is not None:

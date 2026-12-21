@@ -4,10 +4,11 @@ import os
 from pathlib import Path
 
 
-def load_dotenv(path: Path, *, override: bool = False) -> list[str]:
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse simple KEY=VALUE lines (with optional `export ` and quotes) from an env file."""
     if not path.is_file():
-        return []
-    loaded: list[str] = []
+        return {}
+    values: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -18,9 +19,16 @@ def load_dotenv(path: Path, *, override: bool = False) -> list[str]:
         key = key.strip()
         if not key or not key.replace("_", "").isalnum() or key[0].isdigit():
             continue
+        values[key] = _unquote(value.strip())
+    return values
+
+
+def load_dotenv(path: Path, *, override: bool = False) -> list[str]:
+    loaded: list[str] = []
+    for key, value in parse_env_file(path).items():
         if not override and key in os.environ:
             continue
-        os.environ[key] = _unquote(value.strip())
+        os.environ[key] = value
         loaded.append(key)
     return loaded
 

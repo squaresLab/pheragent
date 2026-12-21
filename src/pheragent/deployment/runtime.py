@@ -17,7 +17,7 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 
 from .console import console
-from .interaction import resolved_input_env
+from .interaction import task_environment
 from .redaction import redact_secrets
 from .sandbox import Sandbox
 from .sources import SourceWorkspace
@@ -120,9 +120,7 @@ _DESTRUCTIVE = {
 
 
 def _run(command: list[str], task: DeploymentTask, *, timeout: int = 30) -> dict:
-    env = os.environ.copy()
-    if task.environment.kubeconfig:
-        env["KUBECONFIG"] = str(task.environment.kubeconfig.resolve())
+    env, _, _ = task_environment(task)
     try:
         result = subprocess.run(
             command,
@@ -153,11 +151,7 @@ def _stream_command(
     task_base: Path | None = None,
     output_limit: int = DEFAULT_OUTPUT_LIMIT,
 ) -> dict:
-    env = os.environ.copy()
-    if task.environment.kubeconfig:
-        env["KUBECONFIG"] = str(task.environment.kubeconfig.resolve())
-    input_env, ro_files = resolved_input_env(task, task_base)
-    env.update(input_env)
+    env, ro_files, input_keys = task_environment(task, base=task_base)
     exec_command = command
     exec_cwd = cwd
     if sandbox is not None:
@@ -165,7 +159,7 @@ def _stream_command(
             command,
             env,
             cwd=cwd,
-            extra_env_keys=tuple(input_env),
+            extra_env_keys=input_keys,
             ro_files=ro_files,
         )
         exec_cwd = None
