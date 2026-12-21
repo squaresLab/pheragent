@@ -182,3 +182,108 @@ def test_macos_sandbox_defaults_off_and_explicit_sandbox_errors_cleanly(
     assert deploy_cli._resolve_sandbox_flag(False) is False
     with pytest.raises(RuntimeError, match="requires Linux with bubblewrap"):
         deploy_cli._resolve_sandbox_flag(True)
+
+
+def test_probe_clean_target_and_init_test_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pheragent.deployment.runtime import probe_clean_target
+
+    repo = tmp_path / "svc"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Svc\n", encoding="utf-8")
+
+    # Vacuous check passes on empty target -> already_passing=True.
+    vacuous = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Vacuous", "check": ['test "${host_port:-}" = "8088"']},
+            "sources": {"repositories": [str(repo)]},
+            "environment": {"type": "shell"},
+            "inputs": {"host_port": {"value": "8088"}},
+        }
+    )
+    assert probe_clean_target(vacuous, cwd=tmp_path)[0] is True
+
+    # Real check fails on empty target -> already_passing=False with diagnostic detail.
+    clean = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Real", "check": ["test -f does-not-exist-yet"]},
+            "sources": {"repositories": [str(repo)]},
+            "environment": {"type": "shell"},
+        }
+    )
+    already_passing, detail = probe_clean_target(clean, cwd=tmp_path)
+    assert already_passing is False
+    assert "check #1 exited 1" in detail
+
+    # In `pheragent init`, [t] flags vacuous check and feeds probe warning into [r] revise.
+    out_file = tmp_path / "task.yaml"
+    monkeypatch.setattr(init_task, "check_credentials", lambda _m: None)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    seen_feedback: list[str | None] = []
+
+    def _fake_draft(**kwargs):
+        seen_feedback.append(kwargs.get("feedback"))
+        return (clean if kwargs.get("feedback") else vacuous), [], []
+
+    monkeypatch.setattr(init_task, "draft_and_critique_task", _fake_draft)
+    responses = iter(["t", "r", "Check the actual file", "t", "s"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(responses))
+    args = _build_parser().parse_args(
+        [
+            "init",
+            "--repo",
+            str(repo),
+            "--target",
+            "shell",
+            "--objective",
+            "Deploy svc",
+            "--output",
+            str(out_file),
+        ]
+    )
+    assert init_task.run_init_command(args) == 0
+    captured = capsys.readouterr()
+    assert "Clean-target preflight probe FAILED" in captured.err
+    assert "OK (clean-target invariant)" in captured.out
+    assert seen_feedback[1] is not None
+    assert "Clean-target preflight probe FAILED" in seen_feedback[1]
+    assert "Check the actual file" in seen_feedback[1]
+
+
+def test_deploy_preflight_warns_and_aborts_when_check_already_passes(tmp_path: Path) -> None:
+    from pheragent.deployment.agent import run_deployment_agent
+    from pheragent.deployment.task import Decision
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(
+        yaml.safe_dump(
+            {
+                "task": {"objective": "Demo", "check": ["true"]},
+                "sources": {"repositories": [str(repo)]},
+                "environment": {"type": "shell"},
+                "budgets": {"max_cycles": 4, "max_runtime_minutes": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    called = {"decide": 0}
+
+    def _decide(_payload, _iteration):
+        called["decide"] += 1
+        return Decision(action="finish", reason="done", deployed=False), {}
+
+    report = run_deployment_agent(
+        task_file,
+        tmp_path / "run-abort",
+        execute=True,
+        decide=_decide,
+        preflight_handler=lambda: False,
+    )
+    assert report["status"] == "ABORTED"
+    assert report["preflight_passed"] is True
+    assert called["decide"] == 0

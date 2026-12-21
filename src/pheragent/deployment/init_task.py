@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .console import console
 from .llm import LLMClient, LLMError, check_credentials
+from .runtime import probe_clean_target
 from .serialization import write_yaml
 from .sources import DeploymentSources
 from .task import DeploymentTask
@@ -31,30 +32,38 @@ _KEY_FILENAMES = (
     "helmfile.yaml",
 )
 
-_DRAFTER_INSTRUCTIONS = """You are a senior DevOps engineer drafting a HerAgent deployment task.yaml.
+_DRAFTER_INSTRUCTIONS = """You are a senior DevOps engineer drafting a HerAgent task.yaml.
 
 Given the operator's goal, repositories, target details, and bounded repository snapshot, return a
-valid `DeploymentTask` (`task`) plus concise `notes`:
-- Set `task.objective` to a clear, concrete deployment goal matching the repository's supported route.
-- Write `task.check` as concise, POSIX `sh` black-box verification commands that prove the service is
-  genuinely running (e.g., live HTTP health/API JSON or SQL check, `docker ps` for Docker tasks,
-  `readinessProbe` intact + `kubectl get --raw .../proxy/...` for Kubernetes tasks). Avoid weak
-  checks like bare `-o /dev/null` or `condition=Available` alone.
+valid `DeploymentTask` (`task`) plus concise `notes` following a strict external contract:
+- `task.objective`: a clear, concrete deployment goal matching the repository's supported route.
+- `inputs`: declare ONLY external operator-owned knobs (such as `host_port`, `domain`, external
+  endpoint) with non-sensitive defaults when known. Do NOT declare internal DB/app passwords as
+  plaintext defaults; the deployer generates internal secrets via `ensure_secret`.
+- `task.check`: 1 to 3 short, human-readable POSIX `sh` **black-box** checks verifying the external
+  observable contract (e.g., live HTTP status + app identity/body or API JSON, Kubernetes
+  `readinessProbe` + `kubectl get --raw .../proxy/...`). Reference declared `inputs` via
+  `${var:-default}` instead of hardcoding them. Do NOT couple checks to internal DB passwords,
+  unscoped generic container labels, or long startup retry loops (readiness waiting belongs to the
+  deployer and runbook.sh). Avoid weak checks like bare `-o /dev/null` or `condition=Available`.
 - Keep `constraints.allow_new_infrastructure: false`, `allow_destructive_actions: false`, and
   preserve the operator's declared `sources.repositories`, `environment`, and `allowed_namespaces`.
 - Choose realistic `budgets` (`max_cycles` 25-60, `max_runtime_minutes` 15-60)."""
 
 _CRITIC_INSTRUCTIONS = """You are a strict SRE reviewer auditing a drafted HerAgent task.yaml.
 
-Inspect the draft and repository snapshot for loopholes and safety gaps:
-1. Weak acceptance checks: reject bare `curl -o /dev/null` without content/health validation,
-   Kubernetes `condition=Available` without HTTP readiness probe + live endpoint/SQL verification,
-   or Docker tasks missing a `docker ps` check.
-2. Safety constraints: ensure `allow_new_infrastructure: false`, `allow_destructive_actions: false`,
+Inspect the draft and repository snapshot for loopholes, white-box coupling, and safety gaps:
+1. External black-box checks: reject bare `curl -o /dev/null` without content/health validation or
+   Kubernetes `condition=Available` alone. Also remove white-box coupling to internal default
+   passwords (e.g., `-proot`, hardcoded DB passwords) or unscoped generic container filters; checks
+   must test the external contract and reference declared `inputs` via `${var:-default}`.
+2. Input separation: keep only external operator knobs in `inputs`; never put internal secrets as
+   plaintext defaults.
+3. Safety constraints: ensure `allow_new_infrastructure: false`, `allow_destructive_actions: false`,
    and explicit `allowed_namespaces` for Kubernetes tasks.
-3. Portability & syntax: ensure every `task.check` command is valid POSIX `sh` (no bashisms like
+4. Portability & syntax: ensure every `task.check` command is valid POSIX `sh` (no bashisms like
    `[[ ]]` or `pipefail`, no GNU-only `sed -i`) and fails fast on a clean target.
-4. Fidelity: preserve the operator's declared repository locations, target type, and context.
+5. Fidelity: preserve the operator's declared repository locations, target type, and context.
 
 Return concise `issues` describing what you fixed (or empty list if already solid) and the final
 tightened `revised_task`."""
@@ -392,30 +401,66 @@ def run_init_command(args: argparse.Namespace) -> int:
         if args.yes or not sys.stdin.isatty():
             break
 
-        try:
-            choice = input("Action: [s]ave / [e]dit in $EDITOR / [r]evise / [q]uit [s]: ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            print("\nCancelled.")
-            return 1
-        if choice in {"", "s", "save"}:
-            break
-        if choice in {"q", "quit"}:
-            print("Cancelled without writing file.")
-            return 0
-        if choice in {"e", "edit"}:
-            edited = _edit_in_editor(current_task)
-            if edited is not None:
-                syntax_issues = validate_checks_syntax(edited)
-                if syntax_issues:
-                    for err in syntax_issues:
-                        print(f"  ! {err}", file=sys.stderr)
+        probe_note: str | None = None
+        while True:
+            try:
+                choice = (
+                    input(
+                        "Action: [s]ave / [t]est on target / [e]dit in $EDITOR / "
+                        "[r]evise / [q]uit [s]: "
+                    )
+                    .strip()
+                    .lower()
+                )
+            except (EOFError, KeyboardInterrupt):
+                print("\nCancelled.")
+                return 1
+            if choice in {"", "s", "save"}:
+                feedback = None
+                break
+            if choice in {"q", "quit"}:
+                print("Cancelled without writing file.")
+                return 0
+            if choice in {"t", "test"}:
+                if not current_task.task.check:
+                    print("  No acceptance checks defined to test.")
+                    continue
+                already_passing, detail = probe_clean_target(
+                    current_task, cwd=Path.cwd(), base=Path.cwd(), timeout=15
+                )
+                if already_passing:
+                    probe_note = (
+                        "Clean-target preflight probe FAILED: task.check already passed before "
+                        "deployment. Tighten the check or scope it so it fails on an empty target."
+                    )
+                    print(f"  WARNING: {probe_note}", file=sys.stderr)
                 else:
-                    current_task = edited
-                    break
-            continue
-        if choice in {"r", "revise"}:
-            feedback = input("What should be changed? ").strip()
-            continue
+                    probe_note = None
+                    print(
+                        "  OK (clean-target invariant): task.check failed as expected "
+                        f"before deployment ({detail})."
+                    )
+                continue
+            if choice in {"e", "edit"}:
+                edited = _edit_in_editor(current_task)
+                if edited is not None:
+                    syntax_issues = validate_checks_syntax(edited)
+                    if syntax_issues:
+                        for err in syntax_issues:
+                            print(f"  ! {err}", file=sys.stderr)
+                    else:
+                        current_task = edited
+                        feedback = None
+                        break
+                continue
+            if choice in {"r", "revise"}:
+                user_feedback = input("What should be changed? ").strip()
+                feedback = "\n".join(part for part in (probe_note, user_feedback) if part) or None
+                break
+            print("  Enter s, t, e, r, or q.", file=sys.stderr)
+
+        if feedback is None:
+            break
 
     output: Path = intake["output"]
     data = current_task.model_dump(mode="json", exclude_none=True)

@@ -30,8 +30,10 @@ _CONTINUE_PROMPT = (
     "and final acceptance checks.\n"
     "Organize `script` into short numbered phases with brief `# WHY:` comments on non-obvious "
     'fixes/overrides, use `ensure_secret VAR` for generated secrets, and use `"$KUBE_CONTEXT"` for '
-    "Kubernetes context flags. Keep edits macOS- and Linux-portable (avoid GNU-only `sed -i`; use "
-    "`python3 -c` or a temp file). Put parameterized non-secret knobs with defaults in `config_env`. "
+    "Kubernetes context flags. Wait for all deployed services and endpoints to become ready before "
+    "exiting (readiness waiting belongs in the script, not the check). Keep edits macOS- and "
+    "Linux-portable (avoid GNU-only `sed -i`; use `python3 -c` or a temp file). Put parameterized "
+    "non-secret knobs with defaults in `config_env`, reusing declared task input variable names. "
     "Never hardcode secrets or [REDACTED]."
 )
 

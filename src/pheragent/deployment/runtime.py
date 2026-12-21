@@ -140,6 +140,50 @@ def _run(command: list[str], task: DeploymentTask, *, timeout: int = 30) -> dict
         return {"exit_code": None, "stdout": "", "stderr": redact_secrets(str(exc))}
 
 
+def probe_clean_target(
+    task: DeploymentTask,
+    *,
+    cwd: Path,
+    base: Path | None = None,
+    timeout: int = 15,
+) -> tuple[bool, str]:
+    """Run task.check quickly before deployment to verify checks fail on a clean target.
+
+    Returns (already_passing, detail):
+    - (False, "") when task.check is empty.
+    - (False, detail) when at least one check fails (clean target, as expected).
+    - (True, detail) when all checks already pass before deployment.
+    """
+    if not task.task.check:
+        return False, ""
+    env, _, _ = task_environment(task, base=base)
+    for index, raw_cmd in enumerate(task.task.check, start=1):
+        fast_cmd = re.sub(r"--retry\s+\d+", "--retry 0 --max-time 3", raw_cmd)
+        try:
+            completed = subprocess.run(
+                ["sh", "-c", fast_cmd],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"check #{index} timed out after {timeout}s"
+        except OSError as exc:
+            return False, redact_secrets(str(exc))
+        if completed.returncode != 0:
+            raw_out = (completed.stderr or completed.stdout or "").strip()
+            last_line = raw_out.splitlines()[-1] if raw_out else f"exit {completed.returncode}"
+            return (
+                False,
+                f"check #{index} exited {completed.returncode}: {redact_secrets(last_line)}",
+            )
+    return True, "all acceptance checks already passed before deployment"
+
+
 def _stream_command(
     command: list[str],
     task: DeploymentTask,

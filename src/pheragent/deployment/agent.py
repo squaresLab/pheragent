@@ -23,7 +23,7 @@ from .interaction import (
 from .llm import LLMClient, LLMError, check_credentials
 from .redaction import redact_secrets
 from .runbook import generate_handover, synthesize_runbook
-from .runtime import execute_command, is_state_changing
+from .runtime import execute_command, is_state_changing, probe_clean_target
 from .sandbox import Sandbox
 from .serialization import load_yaml, write_json, write_yaml
 from .sources import DeploymentSources
@@ -279,6 +279,16 @@ def _execute_shell_turn(
 
 StepHandler = Callable[[Decision, list[list[str]]], tuple[str, str]]
 InterruptHandler = Callable[[], tuple[str, str]]
+PreflightHandler = Callable[[], bool]
+
+
+def _prompt_preflight_continue() -> bool:
+    """Confirm whether to continue when task.check already passes before deployment."""
+    try:
+        choice = input("Continue deploying anyway? [c] continue / [q] abort [q]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return choice in {"c", "continue", "y", "yes"}
 
 
 def _prompt_step_action(decision: Decision, commands: list[list[str]]) -> tuple[str, str]:
@@ -387,6 +397,7 @@ def run_deployment_agent(
     step: bool = False,
     step_handler: StepHandler | None = None,
     interrupt_handler: InterruptHandler | None = None,
+    preflight_handler: PreflightHandler | None = None,
 ) -> dict:
     started = time.monotonic()
     task_path = task_path.resolve()
@@ -461,9 +472,32 @@ def run_deployment_agent(
     initial_inputs = json.loads(json.dumps(inputs))
     status, reason = "BUDGET_EXHAUSTED", "request budget exhausted"
     iteration = start_iteration
+    preflight_passed = False
+
+    if execute and not resume and task.task.check:
+        already_passing, detail = probe_clean_target(
+            task, cwd=output / "workspace", base=task_path.parent, timeout=15
+        )
+        if already_passing:
+            preflight_passed = True
+            history.append("preflight_check_passed", detail=detail)
+            print(
+                "Warning: task.check already passed before deployment "
+                "(target may already be running this service or checks are vacuous).",
+                file=sys.stderr,
+            )
+            should_prompt = preflight_handler is not None or (
+                effective_interactive and sys.stdin.isatty()
+            )
+            if should_prompt and not (preflight_handler or _prompt_preflight_continue)():
+                status = "ABORTED"
+                reason = "aborted: task.check already passed before deployment"
 
     deadline = started + task.budgets.max_runtime_minutes * 60
-    for iteration in range(start_iteration + 1, task.budgets.max_cycles + 1):
+    for iteration in range(
+        start_iteration + 1,
+        start_iteration + 1 if status == "ABORTED" else task.budgets.max_cycles + 1,
+    ):
         remaining_seconds = deadline - time.monotonic()
         if remaining_seconds <= 0:
             reason = "runtime budget exhausted"
@@ -769,6 +803,7 @@ def run_deployment_agent(
         "harness": harness_names,
         "components": _component_report(components),
         "latest_feedback": latest_feedback,
+        **({"preflight_passed": True} if preflight_passed else {}),
         **({"workspace_diff": "workspace.diff"} if workspace_diff else {}),
     }
     for component in active_components:

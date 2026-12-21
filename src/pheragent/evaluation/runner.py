@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shlex
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +16,7 @@ from ..deployment.console import console
 from ..deployment.history import RunHistory
 from ..deployment.llm import LLMError
 from ..deployment.runbook import generate_handover, repair_runbook
+from ..deployment.runtime import probe_clean_target
 from ..deployment.serialization import load_yaml
 from ..deployment.task import DeploymentTask
 from .external import check_external_binary, parse_external_variant, run_external_agent
@@ -29,7 +29,7 @@ from .metrics import (
     is_verified_success,
 )
 from .reflexion import reflect_on_run
-from .replay import _run_shell, force_rmtree, load_run_task, replay_runbook, verify_checks
+from .replay import _run_shell, force_rmtree, load_run_task, replay_runbook
 from .report import render_aggregate, render_summary, write_evaluation
 
 
@@ -431,15 +431,8 @@ def _repair_failed_replay(
 def _assert_clean_target(task_path: Path, task_name: str, *, cwd: Path) -> None:
     """Fail fast if task.check already passes on a supposedly clean target before the trial."""
     task = DeploymentTask.model_validate(load_yaml(task_path))
-    if not task.task.check:
-        return
-    fast_checks = [
-        re.sub(r"--retry\s+\d+", "--retry 0 --max-time 3", cmd) for cmd in task.task.check
-    ]
-    probe_task = task.model_copy(
-        update={"task": task.task.model_copy(update={"check": fast_checks})}
-    )
-    if verify_checks(probe_task, cwd, timeout=15).passed:
+    already_passing, _ = probe_clean_target(task, cwd=cwd, base=task_path.parent, timeout=15)
+    if already_passing:
         raise RuntimeError(
             f"dirty target for {task_name}: task.check already passed before trial started"
         )
