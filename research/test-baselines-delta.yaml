@@ -1,0 +1,31 @@
+name: test-baselines-delta
+model: gpt-5.6-terra
+trials: 1
+replay: false
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  # 4 new single-host holdout tasks not in test-single-host-14 (commit 7b1ded0)
+  - name: consul-compose
+    task: src/pheragent/evaluation/tasks/test/consul-compose/task.yaml
+  - name: openimis-compose
+    task: src/pheragent/evaluation/tasks/test/openimis-compose/task.yaml
+  - name: keycloak-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/keycloak-k8s-helm/task.yaml
+  - name: dhis2-ansible
+    task: src/pheragent/evaluation/tasks/test/dhis2-ansible/task.yaml
+  # 4 original holdout tasks whose checks were hardened in commit 7b1ded0 where at least
+  # one baseline passed on the old checks (OpenHands only passed bahmni + voting-app-swarm;
+  # mini-SWE-agent passed all 4).
+  - name: bahmni-compose
+    task: src/pheragent/evaluation/tasks/test/bahmni-compose/task.yaml
+  - name: dhis2-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm/task.yaml
+  - name: voting-app-swarm
+    task: src/pheragent/evaluation/tasks/test/voting-app-swarm/task.yaml
+  - name: xroad-docker
+    task: src/pheragent/evaluation/tasks/test/xroad-docker/task.yaml
+variants:
+  mini-swe-agent: ["external:mini-swe-agent"]
+  openhands: ["external:openhands"]

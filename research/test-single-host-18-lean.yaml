@@ -1,0 +1,54 @@
+name: test-single-host-18-lean
+model: gpt-5.6-terra
+trials: 3
+replay: true
+replay_repairs: 2
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  # Tier 1: Lightweight Docker / Compose / Swarm (5)
+  - name: vaultwarden-docker
+    task: src/pheragent/evaluation/tasks/test/vaultwarden-docker/task.yaml
+  - name: gitea-compose
+    task: src/pheragent/evaluation/tasks/test/gitea-compose/task.yaml
+  - name: nocodb-compose
+    task: src/pheragent/evaluation/tasks/test/nocodb-compose/task.yaml
+  - name: mifos-fineract-compose
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-compose/task.yaml
+  - name: voting-app-swarm
+    task: src/pheragent/evaluation/tasks/test/voting-app-swarm/task.yaml
+  # Tier 2: Heavy DPG Docker / Compose (6)
+  - name: dhis2-compose
+    task: src/pheragent/evaluation/tasks/test/dhis2-compose/task.yaml
+  - name: ckan-compose
+    task: src/pheragent/evaluation/tasks/test/ckan-compose/task.yaml
+  - name: xroad-docker
+    task: src/pheragent/evaluation/tasks/test/xroad-docker/task.yaml
+  - name: bahmni-compose
+    task: src/pheragent/evaluation/tasks/test/bahmni-compose/task.yaml
+  - name: consul-compose
+    task: src/pheragent/evaluation/tasks/test/consul-compose/task.yaml
+  - name: openimis-compose
+    task: src/pheragent/evaluation/tasks/test/openimis-compose/task.yaml
+  # Tier 3: Kubernetes on kind-eval (5)
+  - name: dhis2-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm/task.yaml
+  - name: mifos-fineract-k8s
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-k8s/task.yaml
+  - name: online-boutique-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-helm/task.yaml
+  - name: online-boutique-k8s-kustomize
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-kustomize/task.yaml
+  - name: keycloak-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/keycloak-k8s-helm/task.yaml
+  # Tier 4: Host-level Ansible playbooks (2)
+  # Note: Ansible `become: true` requires host sudo, which bwrap disables.
+  # Run Tier 4 separately via research/test-ansible-2-lean.yaml (sandbox: false)
+  # on a disposable VM if bwrap blocks sudo here.
+  - name: prometheus-ansible
+    task: src/pheragent/evaluation/tasks/test/prometheus-ansible/task.yaml
+  - name: dhis2-ansible
+    task: src/pheragent/evaluation/tasks/test/dhis2-ansible/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]

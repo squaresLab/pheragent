@@ -1,0 +1,17 @@
+name: test-ansible-2-lean
+model: gpt-5.6-terra
+trials: 3
+replay: true
+replay_repairs: 2
+sandbox: false
+reflexion: false
+timeout: 2400
+tasks:
+  # Disposable-VM host-level Ansible tasks (require passwordless sudo / become: true,
+  # which Linux bwrap unprivileged user namespaces strip via PR_SET_NO_NEW_PRIVS).
+  - name: prometheus-ansible
+    task: src/pheragent/evaluation/tasks/test/prometheus-ansible/task.yaml
+  - name: dhis2-ansible
+    task: src/pheragent/evaluation/tasks/test/dhis2-ansible/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]
