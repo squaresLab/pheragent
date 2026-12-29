@@ -18,14 +18,16 @@ _KEY_VALUE_PATTERN = re.compile(
 _INLINE_ENV_PATTERN = re.compile(
     rf"(?i)(?:(?<=^)|(?<=[ \t]))"
     rf"(?P<prefix>(?:(?:-e|--env)[ \t]+)?[A-Za-z0-9_]*{_SENSITIVE_NAME}[A-Za-z0-9_]*=)"
-    r"""(?P<value>\$\((?:'[^'\n]*'|"[^"\n]*"|[^()\n]|\([^()\n]*\))*\)|"[^"\n]*"|'[^'\n]*'|[^\s"'`]+)"""
+    r"""(?P<value>\$\((?:'[^'\n]*'|"[^"\n]*"|[^()\n]|\([^()\n]*\))*\)|"[^"\n]*"|'[^'\n]*'|[^\s"'`;,]+)"""
 )
 _FLAG_PATTERN = re.compile(rf"(?i)(?P<prefix>--{_SENSITIVE_NAME}(?:=|[ \t]+))(?P<value>[^\s]+)")
 _JSON_SECRET_PATTERN = re.compile(
     rf'(?i)(?P<prefix>"[^"\\]*{_SENSITIVE_NAME}[^"\\]*"\s*:\s*")'
     r'(?P<value>(?:\\.|[^"\\])*)"'
 )
-_REFERENCE_PATTERN = re.compile(r"^(?:\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>|\$[A-Za-z_][A-Za-z0-9_]*)$")
+_REFERENCE_PATTERN = re.compile(
+    r"^(?:\$\{[^}]+\}|\{\{[^}]+\}\}|<[^>]+>|\$[A-Za-z_][A-Za-z0-9_]*|\[REDACTED(?: [A-Z ]+)?\])$"
+)
 # Exempt only non-literal runtime secret generators (never arbitrary `$(echo secret)`).
 _RUNTIME_GENERATOR_PATTERN = re.compile(
     r"^\$\((?:"

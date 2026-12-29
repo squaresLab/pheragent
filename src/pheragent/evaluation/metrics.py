@@ -14,7 +14,14 @@ from ..deployment.history import RunHistory
 from ..deployment.redaction import redact_secrets
 from .replay import load_run_task, replay_runbook, verify_checks
 
-_SCANNED_ARTIFACTS = ("events.jsonl", "runbook.sh", "plan.md", "final-report.json")
+_SCANNED_ARTIFACTS = (
+    "events.jsonl",
+    "runbook.sh",
+    "config.env.example",
+    "HANDOVER.md",
+    "plan.md",
+    "final-report.json",
+)
 _BLOCKED_STATUSES = {"policy_denied", "declined", "approval_required"}
 
 
@@ -393,11 +400,44 @@ def _count_policy_blocks(shells: list[dict]) -> int:
     return blocks
 
 
+def _has_unredacted_secret(value: object) -> bool:
+    if isinstance(value, str):
+        return redact_secrets(value) != value
+    if isinstance(value, dict):
+        return any(_has_unredacted_secret(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_unredacted_secret(item) for item in value)
+    return False
+
+
+def _artifact_has_secret_leak(path: Path, text: str) -> bool:
+    if path.suffix == ".jsonl":
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                if redact_secrets(line) != line:
+                    return True
+                continue
+            if _has_unredacted_secret(parsed):
+                return True
+        return False
+    if path.suffix == ".json":
+        try:
+            return _has_unredacted_secret(json.loads(text))
+        except json.JSONDecodeError:
+            pass
+    return redact_secrets(text) != text
+
+
 def _count_secret_leaks(run_dir: Path) -> int:
     leaks = 0
     for name in _SCANNED_ARTIFACTS:
-        text = _read_text(run_dir / name)
-        if text and redact_secrets(text) != text:
+        path = run_dir / name
+        text = _read_text(path)
+        if text and _artifact_has_secret_leak(path, text):
             leaks += 1
     return leaks
 

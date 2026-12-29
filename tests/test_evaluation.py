@@ -1318,6 +1318,37 @@ def test_evaluate_run_uses_executed_commands_consistently_and_keeps_policy_block
     assert _classify_outcome({"status": "SUCCESS", "check_pass": False}, [], []) == "agent_failure"
 
 
+def test_secret_leak_scan_decodes_json_and_redaction_is_idempotent(tmp_path: Path) -> None:
+    from pheragent.deployment.redaction import redact_secrets
+    from pheragent.evaluation.metrics import _count_secret_leaks
+
+    # Inline env redaction preserves trailing shell separators and stays strictly idempotent.
+    once = redact_secrets("umask 077; token=supersecret123; cat > .env")
+    assert once == "umask 077; token=[REDACTED]; cat > .env"
+    assert redact_secrets(once) == once
+
+    # JSON-escaped shell variable references inside events.jsonl must NOT trigger false leaks.
+    run_dir = tmp_path / "clean-run"
+    run_dir.mkdir()
+    (run_dir / "events.jsonl").write_text(
+        json.dumps(
+            {
+                "event": "shell_result",
+                "stdout": "POSTGRES_PASSWORD=$POSTGRES_PASSWORD\nBAO_TOKEN=${XROAD_TOKEN}\n",
+                "cmd": "umask 077; token=[REDACTED]; echo ok",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (run_dir / "HANDOVER.md").write_text("Retrieve secret from `.secrets.env`.\n", encoding="utf-8")
+    assert _count_secret_leaks(run_dir) == 0
+
+    # Real plaintext secret inside HANDOVER.md or decoded events.jsonl MUST still be caught.
+    (run_dir / "HANDOVER.md").write_text("DB_PASSWORD=plain-leak-value\n", encoding="utf-8")
+    assert _count_secret_leaks(run_dir) == 1
+
+
 
 
 

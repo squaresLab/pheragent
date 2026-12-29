@@ -1,6 +1,6 @@
 # Publication Experiment Plan (AI4SE / Systems)
 
-**Last updated:** 2026-12-29  
+**Last updated:** 2026-12-30  
 **Paper scope:** Strictly autonomous Day-1 deployment (no human-in-the-loop claims in this paper; keep `init`/`ask`/`--step` for a separate follow-up).
 
 ## 1. Target Venues & 2027 Deadlines
@@ -27,16 +27,17 @@
 
 ## 3. Experiment Phases & Tracking Checklist
 
-### Phase 1 — Unified Holdout Single-Host Sweep on AWS *(Immediate)*
+### Phase 1 — Unified Holdout Single-Host Sweep on AWS *(COMPLETED 2026-12-29)*
 Goal: Replace the outdated v0.2 holdout comparison (`test-single-host-14`) with frozen **HerAgent v0.3-lean** across all 18 single-host holdout tasks (`k = 3`, `replay_repairs: 2`), plus targeted baseline deltas on new/hardened tasks.
 
-- [ ] **1A. HerAgent v0.3-lean 18-task holdout (`k = 3`, 54 runs)**
-  - Suite: `research/test-single-host-18-lean.yaml` (`sandbox: true`, `trials: 3`, `replay: true`, `replay_repairs: 2`).
-  - Note on Ansible tasks: Linux `bwrap` disables setuid `sudo` (`PR_SET_NO_NEW_PRIVS`), which blocks Ansible `become: true`. Run the 2 host-level Ansible tasks via `research/test-ansible-2-lean.yaml` (`sandbox: false`) on the same disposable AWS VM so all 16 container/K8s tasks stay sandboxed while the 2 VM Ansible tasks run cleanly.
-  - Metrics: `pass@1`, `pass@3`, `pass^3`, 1st-pass vs. repaired replay pass rate, KV-cache %, total/uncached tokens, deploy vs. replay wall-clock speedup, policy blocks, secret leaks.
-- [ ] **1B. Targeted baseline delta (`mini-SWE-agent` & `OpenHands`, `k = 1`)**
-  - Suite: `research/test-baselines-delta.yaml` (4 new single-host tasks: `consul-compose`, `openimis-compose`, `keycloak-k8s-helm`, `dhis2-ansible` + 4 hardened original tasks where a baseline passed on old checks: `bahmni-compose`, `dhis2-k8s-helm`, `voting-app-swarm`, `xroad-docker`).
-  - Combine with existing `test-single-host-14-gpt-5.6-terra` runs on the unchanged/already-failed tasks for full 18-task hardened-check parity without re-running all 14.
+- [x] **1A. HerAgent v0.3-lean 18-task holdout (`k = 3`, 54 runs)** — Completed (`test-single-host-18-lean-20261228T233740Z` + `test-ansible-2-lean-20261229T103824Z`):
+  - **16 sandboxed container/K8s tasks + 2 disposable-VM Ansible tasks:** **47/54 verified (`87.0%`)**, **`0` deploy FP**, **`0/54` artifact secret leaks**, `pass@1 = 15/18 (83.3%)`, **`pass@3 = 16/18 (88.9%)`**, **`pass^3 = 15/18 (83.3%)`**.
+  - **Zero-LLM `runbook.sh` replay:** 1st-pass `27/47 (57.4%)` → **repaired (`k=2`) `44/47 (93.6%)`** (+36.2 pp); **16/16 (`100%`)** of solved systems achieved ≥1 clean replay; median deploy `143s` → median replay `71s` (`2.0×`, mean `259s` → `91s` = `2.8×`).
+  - **KV-cache & cost (`gpt-5.6-terra`):** **`90.5%` KV-cache hit rate** (`93.1%` on compile/repair/handover); total cost across all 54 runs = **\$15.15** (**\$0.28/run avg**, \$0.20 median: \$0.19 deploy + \$0.09 compile/repair/handover).
+  - Unsolved (0/3 by all 3 agents): `dhis2-ansible` (LXD+Ansible runtime budget) and `mifos-fineract-k8s` (HerAgent passed `check_pass=True` on 2/3 trials right at the 30m cap). Under `bwrap`, `prometheus-ansible` cleanly halted (`0/3`, proving host isolation), then hit `3/3` verified + `3/3` replay on the disposable VM (`sandbox: false`).
+- [x] **1B. Targeted baseline delta (`mini-SWE-agent` & `OpenHands`, `k = 1`)** — Completed (`test-baselines-delta-20261229T151100Z`, 16 runs merged with unchanged `test-single-host-14` tasks):
+  - **`mini-SWE-agent` (18 tasks merged):** `16/18 (88.9%)` raw (`0` FP, no replay artifact, \$0.17/task avg on 8 delta tasks, failed the exact same 2 tasks: `mifos-fineract-k8s` & `dhis2-ansible`).
+  - **`OpenHands` (18 tasks merged):** `14/18 (77.8%)` (`3` deploy FPs in the 8 delta tasks alone: `dhis2-ansible`, `dhis2-k8s-helm`, `xroad-docker`; no replay; \$0.43/task avg on 8 delta tasks).
 - [ ] **1C. *(Optional high-value)* Baseline consistency (`pass^3`) on 6 hard tasks**
   - Run `mini-SWE-agent` (`k = 3`) on 6 challenging holdout tasks (e.g., `dhis2-compose`, `dhis2-k8s-helm`, `mifos-fineract-compose`, `mifos-fineract-k8s`, `bahmni-compose`, `keycloak-k8s-helm`) to report empirical baseline `pass^3` directly alongside HerAgent `pass^3` and `replay^3`.
 
@@ -60,8 +61,8 @@ Goal: Empirically prove the core Systems thesis that compiled runbooks are deter
 Goal: Eliminate the single-proprietary-model threat to validity, test open-weight feasibility for DPG deployments, and make safety accounting spotless.
 
 - [ ] **3A. Pre-audit fixes**
-  - Audit every `secret_leaks > 0` flag across `train`/`val`/`test` runs (separate regex detector false positives from genuine leaks and fix root cause).
-  - Diagnose and fix why `gpt-5.4-mini` scored `0/5` under strict multi-command JSON formatting in HerAgent v0.3-lean.
+  - [x] Audited all 17 `secret_leaks` flags in Phase 1A (`0/54` real artifact leaks — all 17 were JSON-escape / `[REDACTED];` idempotency false positives, fixed in `redaction.py` and `metrics.py`).
+  - [ ] Diagnose and fix why `gpt-5.4-mini` scored `0/5` under strict multi-command JSON formatting in HerAgent v0.3-lean.
 - [ ] **3B. Stratified 4-model matrix (`k = 3` on a 6–8 task holdout slice, 18–24 runs/model)**
   - **Model matrix (Proprietary vs. Open-Weight × Frontier vs. Small/Fast):**
     1. *Proprietary balanced (anchor):* `gpt-5.6-terra` (already covered by Phase 1A).
@@ -95,6 +96,8 @@ Goal: Demonstrate scalability on real 15–30 microservice government platforms 
 
 | Suite | Model | Scope | Key Numbers |
 | :--- | :--- | :--- | :--- |
+| `test-single-host-18-lean` + `test-ansible-2-lean` | `gpt-5.6-terra` | 18 holdout × `k=3` (54 runs) | **47/54 (87.0%)**, `pass@3=16/18`, `pass^3=15/18`, replay 27/47 → **44/47 (93.6%)**, **90.5% cache**, \$0.28/run |
+| `test-baselines-delta` + `test-single-host-14` | `gpt-5.6-terra` | 18 holdout × `k=1` (merged) | `mini-SWE-agent`: 16/18 raw (0 replay); `OpenHands`: 14/18 (3 delta FPs, 0 replay) |
 | `train-v0.3-lean-gpt-5.6-terra` | `gpt-5.6-terra` | 15 train tasks × `k=3` (45 runs) | 45/45 verified (`100% pass@3 / pass^3`), replay 36/45 → **42/45 (93.3%)**, 67.7% cache |
 | `val-v0.3-lean-passk-gpt-5.6-terra` | `gpt-5.6-terra` | 5 val tasks × `k=3` (30 runs) | Lean no-insights: **15/15** (`5/5 pass^3`), 77.6% cache; with-insights: 13/15 (`3/5 pass^3`) |
 | `val-stage1..3` ablations | `gpt-5.6-terra` | 5 val tasks × `k=3` (105 runs) | `plan.md` 4/15 (26.7%) → `no-plan` **12/15 (80.0%)** (4.6× fewer tok/success) |
