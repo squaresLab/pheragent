@@ -50,18 +50,30 @@ Goal: Empirically prove the core Systems thesis that compiled runbooks are deter
 - [ ] **2C. Compilation ablation & agent-agnostic compiler test**
   - On Phase 1A holdout runs, compare (i) static log extraction (`history.runbook`) vs. (ii) 1st-pass KV-cached LLM synthesis vs. (iii) synthesis + `k = 2` execution-grounded repair.
   - Run our runbook compiler + `k = 2` repair loop on 6–8 verified `mini-SWE-agent` trajectories to directly answer *"why not bolt this onto mini-SWE-agent?"*
+- [ ] **2D. Cross-trial synthesized runbook variance (`t1` vs. `t2` vs. `t3`) *(0 extra LLM tokens)***
+  - Compare the 3 compiled `runbook.sh` bodies (excluding fixed header/footer, comments, and blank lines) produced across `k = 3` trials of each Phase 1A task:
+    - **Structural/lexical divergence:** executable line/command counts and pairwise edit/Jaccard similarity across `(t1, t2, t3)`.
+    - **Operational divergence:** whether all 3 trials chose the same deployment route (chart/Compose file/pinned image), parameterized the same `config.env` knobs, and achieved similar replay latency.
+    - **Variance vs. determinism contrast:** contrast cross-trial synthesis variance against within-script `replay^3` determinism from Phase 2A.
 
 ### Phase 3 — Cross-Model Generalization & Safety Audit *(Weeks 3–4)*
-Goal: Eliminate the single-proprietary-model threat to validity and make safety accounting spotless.
+Goal: Eliminate the single-proprietary-model threat to validity, test open-weight feasibility for DPG deployments, and make safety accounting spotless.
 
 - [ ] **3A. Pre-audit fixes**
   - Audit every `secret_leaks > 0` flag across `train`/`val`/`test` runs (separate regex detector false positives from genuine leaks and fix root cause).
   - Diagnose and fix why `gpt-5.4-mini` scored `0/5` under strict multi-command JSON formatting in HerAgent v0.3-lean.
-- [ ] **3B. Multi-model evaluation (`val` 5 tasks × `k = 3`, or 8 holdout tasks × `k = 1`)**
-  - Evaluate HerAgent v0.3-lean on:
-    1. Frontier OpenAI (`gpt-5.6-terra`, baseline reference)
-    2. Second model family (**Claude Sonnet** or **Gemini Pro**)
-    3. Small / open-weight tier (fixed **`gpt-5.4-mini`** or **Qwen3-Coder / DeepSeek**)
+- [ ] **3B. Stratified 4-model matrix (`k = 3` on a 6–8 task holdout slice, 18–24 runs/model)**
+  - **Model matrix (Proprietary vs. Open-Weight × Frontier vs. Small/Fast):**
+    1. *Proprietary balanced (anchor):* `gpt-5.6-terra` (already covered by Phase 1A).
+    2. *Cross-family proprietary:* **Claude Sonnet** or **Gemini Pro** (tests vendor-independence of lean harness + KV-cache + compiler).
+    3. *Frontier open-weight:* **DeepSeek** (`deepseek-v4-pro` / `deepseek-flash`, 90% KV-cache discount) or **Qwen3-Coder** via OpenRouter (`$5–$10` credit avoids free-tier rate limits).
+    4. *Small / economy tier:* `gpt-5.6-luna` (or fixed `gpt-5.4-mini` / smaller Qwen) to locate the capability cliff and optionally test asymmetric *small explore + frontier repair*.
+  - **Stratified 6–8 task slice** (1 light + 1 heavy per tool family):
+    - Docker: `vaultwarden-docker`, `xroad-docker`
+    - Docker Compose: `gitea-compose`, `dhis2-compose` (or `openimis-compose`)
+    - Kubernetes: `online-boutique-k8s-kustomize`, `keycloak-k8s-helm` (or `dhis2-k8s-helm`)
+    - Optional +2: `voting-app-swarm`, `prometheus-ansible`
+  - **Target outputs:** `pass@1`, `pass@3`, `pass^3`, 1st-pass vs. repaired replay rate, KV-cache hit %, cache-adjusted dollar cost per verified deployment, and a **Cost–Reliability Pareto Frontier** plot with break-even redeployment count $N^*$.
 
 ### Phase 4 — Cloud-Scale DPG Systems Study & Low-Cost Analysis *(Weeks 4–5)*
 Goal: Demonstrate scalability on real 15–30 microservice government platforms and ground our motivation empirically.
