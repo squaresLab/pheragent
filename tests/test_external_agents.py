@@ -476,6 +476,20 @@ def test_claude_code_openrouter_env_and_stream_json_parsing(
         {
             "type": "assistant",
             "message": {
+                "id": "msg_1",
+                "content": [{"type": "thinking", "thinking": "check workspace"}],
+                "usage": {
+                    "input_tokens": 200,
+                    "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 300,
+                    "output_tokens": 5,
+                },
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
                 "content": [
                     {
                         "type": "tool_use",
@@ -517,6 +531,7 @@ def test_claude_code_openrouter_env_and_stream_json_parsing(
                 "cache_read_input_tokens": 1500,
                 "cache_creation_input_tokens": 300,
                 "output_tokens": 120,
+                "output_tokens_details": {"thinking_tokens": 45},
             },
         },
     ]
@@ -534,9 +549,10 @@ def test_claude_code_openrouter_env_and_stream_json_parsing(
         "input_tokens": 2050,
         "cached_tokens": 1500,
         "output_tokens": 120,
-        "reasoning_tokens": 0,
+        "reasoning_tokens": 45,
         "total_tokens": 2170,
     }
+    assert sum(t["usage"].get("total_tokens", 0) for t in parsed["turns"]) == 2170
     assert len(parsed["shells"]) == 1
     assert parsed["shells"][0]["command"] == ["touch", "ready.txt"]
     assert parsed["shells"][0]["exit_code"] == 0

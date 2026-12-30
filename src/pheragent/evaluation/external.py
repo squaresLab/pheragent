@@ -1007,11 +1007,15 @@ def _anthropic_usage_dict(raw_u: Any) -> dict[str, int]:
     cache_write = int(raw_u.get("cache_creation_input_tokens") or 0)
     gross_in = base_in + cache_read + cache_write
     out = int(raw_u.get("output_tokens") or 0)
+    out_details = raw_u.get("output_tokens_details")
+    reasoning = int(
+        (out_details.get("thinking_tokens") if isinstance(out_details, dict) else 0) or 0
+    )
     return {
         "input_tokens": gross_in,
         "cached_tokens": cache_read,
         "output_tokens": out,
-        "reasoning_tokens": 0,
+        "reasoning_tokens": reasoning,
         "total_tokens": gross_in + out,
     }
 
@@ -1025,14 +1029,7 @@ def _parse_claude_code_result(
     turns: list[dict[str, Any]] = []
     shells: list[dict[str, Any]] = []
     by_tool_id: dict[str, dict[str, Any]] = {}
-    step_usage_sum = {
-        "requests": 0,
-        "input_tokens": 0,
-        "cached_tokens": 0,
-        "output_tokens": 0,
-        "reasoning_tokens": 0,
-        "total_tokens": 0,
-    }
+    by_msg_id: dict[str, dict[str, Any]] = {}
     result_usage: dict[str, int] | None = None
     cost_usd: float | None = None
     num_turns = 0
@@ -1053,14 +1050,23 @@ def _parse_claude_code_result(
 
         ev_type = str(event.get("type") or "")
         if ev_type == "assistant":
-            turn_idx += 1
             msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            msg_id = str(msg.get("id") or "")
             step_u = _anthropic_usage_dict(msg.get("usage"))
-            if step_u["total_tokens"] > 0:
-                for key, val in step_u.items():
-                    step_usage_sum[key] += val
-                step_usage_sum["requests"] += 1
-                turns.append({"iteration": turn_idx, "command": [], "usage": step_u})
+            # Stream-JSON emits multiple assistant events per message id (one per content block),
+            # repeating the same prompt usage; deduplicate by message id to prevent double-counting.
+            if msg_id and msg_id in by_msg_id:
+                existing = by_msg_id[msg_id]
+                if step_u["total_tokens"] >= existing["usage"].get("total_tokens", 0):
+                    existing["usage"] = step_u
+                active_iter = int(existing["iteration"])
+            else:
+                turn_idx += 1
+                active_iter = turn_idx
+                turn_rec = {"iteration": active_iter, "command": [], "usage": step_u}
+                turns.append(turn_rec)
+                if msg_id:
+                    by_msg_id[msg_id] = turn_rec
             for block in msg.get("content") or []:
                 if not isinstance(block, dict):
                     continue
@@ -1074,7 +1080,7 @@ def _parse_claude_code_result(
                     cmd_str = str(inp.get("command") or "").strip()
                     if cmd_str:
                         entry = {
-                            "iteration": turn_idx,
+                            "iteration": active_iter,
                             "command": _split_shell_cmd(cmd_str),
                             "exit_code": None,
                             "state_changing": _guess_state_changing(cmd_str),
@@ -1102,21 +1108,31 @@ def _parse_claude_code_result(
             res_u = _anthropic_usage_dict(event.get("usage"))
             if res_u["total_tokens"] > 0:
                 result_usage = {
-                    "requests": max(step_usage_sum["requests"], num_turns, 1),
+                    "requests": max(len(turns), num_turns, 1),
                     **res_u,
                 }
             if event.get("result"):
                 last_reason = str(event["result"]).strip()
 
+    step_usage_sum = {
+        "requests": sum(1 for t in turns if t["usage"].get("total_tokens", 0) > 0),
+        "input_tokens": sum(t["usage"].get("input_tokens", 0) for t in turns),
+        "cached_tokens": sum(t["usage"].get("cached_tokens", 0) for t in turns),
+        "output_tokens": sum(t["usage"].get("output_tokens", 0) for t in turns),
+        "reasoning_tokens": sum(t["usage"].get("reasoning_tokens", 0) for t in turns),
+        "total_tokens": sum(t["usage"].get("total_tokens", 0) for t in turns),
+    }
     usage = result_usage if result_usage is not None else step_usage_sum
-    if result_usage is not None and not turns:
-        turns.append(
-            {
-                "iteration": max(1, num_turns),
-                "command": [],
-                "usage": {k: v for k, v in result_usage.items() if k != "requests"},
-            }
-        )
+    if result_usage is not None:
+        # Keep turn count intact while storing authoritative aggregate usage once so
+        # RunHistory.usage() matches final-report.json without partial-block inflation.
+        for t in turns:
+            t["usage"] = {}
+        agg_u = {k: v for k, v in result_usage.items() if k != "requests"}
+        if turns:
+            turns[-1]["usage"] = agg_u
+        else:
+            turns.append({"iteration": max(1, num_turns), "command": [], "usage": agg_u})
 
     if timed_out:
         status = "FAILED"
