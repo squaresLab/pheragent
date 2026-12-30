@@ -9,6 +9,8 @@ tasks:
       heragent-trace: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__vaultwarden-docker__t1
       mini-swe-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/mini-swe-agent__vaultwarden-docker__t1
       openhands-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/openhands__vaultwarden-docker__t1
+      codex-trace: .pheragent/trajectories/test/test-codex-8-20261230T180836Z/codex__vaultwarden-docker__t1
+      claude-code-trace: .pheragent/trajectories/test/test-claude-code-8-20261230T182010Z/claude-code__vaultwarden-docker__t1
     reference_session: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__vaultwarden-docker__t1
 
   - name: gitea-compose
@@ -17,6 +19,8 @@ tasks:
       heragent-trace: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__gitea-compose__t1
       mini-swe-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/mini-swe-agent__gitea-compose__t1
       openhands-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/openhands__gitea-compose__t1
+      codex-trace: .pheragent/trajectories/test/test-codex-8-20261230T180836Z/codex__gitea-compose__t1
+      claude-code-trace: .pheragent/trajectories/test/test-claude-code-8-20261230T182010Z/claude-code__gitea-compose__t1
     reference_session: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__gitea-compose__t1
 
   - name: nocodb-compose
@@ -25,6 +29,8 @@ tasks:
       heragent-trace: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__nocodb-compose__t1
       mini-swe-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/mini-swe-agent__nocodb-compose__t1
       openhands-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/openhands__nocodb-compose__t1
+      codex-trace: .pheragent/trajectories/test/test-codex-remaining-10-20261230T184722Z/codex__nocodb-compose__t1
+      claude-code-trace: .pheragent/trajectories/test/test-claude-code-remaining-10-20261230T204349Z/claude-code__nocodb-compose__t1
     reference_session: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__nocodb-compose__t1
 
   - name: consul-compose
@@ -33,6 +39,8 @@ tasks:
       heragent-trace: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__consul-compose__t1
       mini-swe-trace: .pheragent/trajectories/test/test-baselines-delta-20261229T151100Z/mini-swe-agent__consul-compose__t1
       openhands-trace: .pheragent/trajectories/test/test-baselines-delta-20261229T151100Z/openhands__consul-compose__t1
+      codex-trace: .pheragent/trajectories/test/test-codex-remaining-10-20261230T184722Z/codex__consul-compose__t1
+      claude-code-trace: .pheragent/trajectories/test/test-claude-code-remaining-10-20261230T204349Z/claude-code__consul-compose__t1
     reference_session: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__consul-compose__t1
 
   - name: ckan-compose
@@ -41,6 +49,8 @@ tasks:
       heragent-trace: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__ckan-compose__t1
       mini-swe-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/mini-swe-agent__ckan-compose__t1
       openhands-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/openhands__ckan-compose__t1
+      codex-trace: .pheragent/trajectories/test/test-codex-remaining-10-20261230T184722Z/codex__ckan-compose__t1
+      claude-code-trace: .pheragent/trajectories/test/test-claude-code-remaining-10-20261230T204349Z/claude-code__ckan-compose__t1
     reference_session: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__ckan-compose__t1
 
   - name: mifos-fineract-compose
@@ -49,6 +59,8 @@ tasks:
       heragent-trace: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__mifos-fineract-compose__t1
       mini-swe-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/mini-swe-agent__mifos-fineract-compose__t1
       openhands-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/openhands__mifos-fineract-compose__t1
+      codex-trace: .pheragent/trajectories/test/test-codex-remaining-10-20261230T184722Z/codex__mifos-fineract-compose__t1
+      claude-code-trace: .pheragent/trajectories/test/test-claude-code-remaining-10-20261230T204349Z/claude-code__mifos-fineract-compose__t1
     reference_session: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__mifos-fineract-compose__t1
 
   - name: keycloak-k8s-helm
@@ -57,6 +69,8 @@ tasks:
       heragent-trace: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__keycloak-k8s-helm__t1
       mini-swe-trace: .pheragent/trajectories/test/test-baselines-delta-20261229T151100Z/mini-swe-agent__keycloak-k8s-helm__t1
       openhands-trace: .pheragent/trajectories/test/test-baselines-delta-20261229T151100Z/openhands__keycloak-k8s-helm__t1
+      codex-trace: .pheragent/trajectories/test/test-codex-8-20261230T180836Z/codex__keycloak-k8s-helm__t1
+      claude-code-trace: .pheragent/trajectories/test/test-claude-code-8-20261230T182010Z/claude-code__keycloak-k8s-helm__t1
     reference_session: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__keycloak-k8s-helm__t1
 
   - name: online-boutique-k8s-kustomize
@@ -65,4 +79,6 @@ tasks:
       heragent-trace: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__online-boutique-k8s-kustomize__t1
       mini-swe-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/mini-swe-agent__online-boutique-k8s-kustomize__t1
       openhands-trace: .pheragent/trajectories/test/test-single-host-14-gpt-5.6-terra/openhands__online-boutique-k8s-kustomize__t1
+      codex-trace: .pheragent/trajectories/test/test-codex-8-20261230T180836Z/codex__online-boutique-k8s-kustomize__t1
+      claude-code-trace: .pheragent/trajectories/test/test-claude-code-8-20261230T182010Z/claude-code__online-boutique-k8s-kustomize__t1
     reference_session: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__online-boutique-k8s-kustomize__t1

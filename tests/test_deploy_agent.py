@@ -1257,6 +1257,74 @@ def test_llm_client_json_object_multiturn_and_unmasked_safety_retry(
     assert credit_calls["count"] == 1
 
 
+def test_llm_client_exponential_transport_backoff_preserves_schema_attempt_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pheragent.deployment import llm as llm_module
+    from pheragent.deployment.llm import LLMClient, LLMError
+    from pheragent.deployment.task import Decision
+
+    class _Resp:
+        def __init__(self, text: str) -> None:
+            self.choices = [type("C", (), {"message": type("M", (), {"content": text})()})()]
+            self.usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+
+    # 1. Transient 429 + mid-stream drops retry with capped exponential backoff and recover.
+    flaky = {"count": 0}
+
+    class _FlakyProvider:
+        @staticmethod
+        def completion(**_kwargs):
+            flaky["count"] += 1
+            if flaky["count"] <= 3:
+                raise RuntimeError("OpenrouterException - code 429 engine_overloaded")
+            if flaky["count"] == 4:
+                raise RuntimeError("Response payload is not completed: TransferEncodingError")
+            return _Resp('{"action":"shell","reason":"ok","commands":[["ls"]]}')
+
+    monkeypatch.setattr(llm_module, "_litellm", lambda: _FlakyProvider)
+    client = LLMClient(model="openrouter/qwen/qwen3-coder", retry_delay=2.0)
+    decision, _ = client.complete(Decision, instructions="sys", payload={"a": 1}, max_attempts=2)
+    assert decision.command == ["ls"]
+    assert flaky["count"] == 5
+    assert sleeps == [2.0, 4.0, 8.0, 16.0]
+
+    # 2. Invalid JSON still fails strictly after max_attempts=2 (never borrows transport retries).
+    sleeps.clear()
+    bad_json = {"count": 0}
+
+    class _BadJson:
+        @staticmethod
+        def completion(**_kwargs):
+            bad_json["count"] += 1
+            return _Resp("not json at all")
+
+    monkeypatch.setattr(llm_module, "_litellm", lambda: _BadJson)
+    with pytest.raises(LLMError) as exc_info:
+        client.complete(Decision, instructions="sys", payload={"a": 1}, max_attempts=2)
+    assert exc_info.value.status == "invalid_response"
+    assert bad_json["count"] == 2
+    assert sleeps == []
+
+    # 3. HTTP 402 credit error fails immediately on attempt 1 with zero sleep.
+    credit402 = {"count": 0}
+
+    class _Credit402:
+        @staticmethod
+        def completion(**_kwargs):
+            credit402["count"] += 1
+            raise RuntimeError("API Error: 402 This request would exceed your available credits")
+
+    monkeypatch.setattr(llm_module, "_litellm", lambda: _Credit402)
+    with pytest.raises(LLMError):
+        client.complete(Decision, instructions="sys", payload={"a": 1}, max_attempts=2)
+    assert credit402["count"] == 1
+    assert sleeps == []
+
+
 def test_agent_batched_commands_runs_all_commands_and_returns_all_outputs(tmp_path: Path) -> None:
     from pheragent.deployment.history import RunHistory
 

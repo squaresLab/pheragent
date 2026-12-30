@@ -15,9 +15,13 @@ from .telemetry import set_output, span
 
 DEFAULT_MODEL = "gpt-5.6-terra"
 _RETRY_BACKOFF_SECONDS = 2.0
+_DEFAULT_MAX_TRANSPORT_RETRIES = 5
+_MAX_BACKOFF_SECONDS = 32.0
 _NON_RETRYABLE_MARKERS = (
     "credit_balance_exhausted",
     "insufficient_quota",
+    "exceed your available credits",
+    "402",
     "invalid_api_key",
     "authentication",
 )
@@ -30,8 +34,16 @@ _SAFETY_MARKERS = (
 _TRANSIENT_MARKERS = (
     "ratelimit",
     "rate_limit",
+    "429",
+    "engine_overloaded",
     "apiconnectionerror",
     "serviceunavailable",
+    "502",
+    "503",
+    "bad gateway",
+    "payload is not completed",
+    "transferencodingerror",
+    "chunked",
     "timeout",
     "timed out",
     "temporarily unavailable",
@@ -110,6 +122,7 @@ class LLMClient:
         max_output_tokens: int | None = None,
         reasoning_effort: str | None = None,
         retry_delay: float = _RETRY_BACKOFF_SECONDS,
+        max_transport_retries: int = _DEFAULT_MAX_TRANSPORT_RETRIES,
     ) -> None:
         self.model = model
         self.base_url = base_url
@@ -117,6 +130,7 @@ class LLMClient:
         self.max_output_tokens = max_output_tokens
         self.reasoning_effort = reasoning_effort
         self.retry_delay = retry_delay
+        self.max_transport_retries = max(0, max_transport_retries)
 
     def complete[T: BaseModel](
         self,
@@ -183,7 +197,10 @@ class LLMClient:
             **{"gen_ai.request.model": self.model},
         ) as active_span:
             try:
-                for attempts in range(1, max_attempts + 1):
+                model_attempts = 0
+                transport_retries = 0
+                while True:
+                    attempts += 1
                     content = ""
                     attempt_usage: dict[str, int] = {}
                     try:
@@ -194,7 +211,9 @@ class LLMClient:
                             usage[key] = usage.get(key, 0) + amount
                         value = response_model.model_validate_json(_strip_json_fences(content))
                     except Exception as exc:
-                        if _is_safety_filter_error(exc):
+                        is_safety = _is_safety_filter_error(exc)
+                        is_transport = _is_transient_transport_error(exc)
+                        if is_safety:
                             saw_content_policy = True
                         if on_attempt:
                             on_attempt(
@@ -206,10 +225,23 @@ class LLMClient:
                                     "error": str(exc),
                                 }
                             )
-                        retryable = isinstance(exc, ValueError) or _is_retryable_provider_error(exc)
-                        if not retryable or attempts == max_attempts:
+                        if is_transport:
+                            transport_retries += 1
+                            if transport_retries > self.max_transport_retries:
+                                raise
+                            if self.retry_delay > 0:
+                                delay = min(
+                                    _MAX_BACKOFF_SECONDS,
+                                    self.retry_delay * (2 ** (transport_retries - 1)),
+                                )
+                                time.sleep(delay)
+                            continue
+                        model_attempts += 1
+                        if not (isinstance(exc, ValueError) or is_safety) or (
+                            model_attempts >= max_attempts
+                        ):
                             raise
-                        if not isinstance(exc, ValueError) and self.retry_delay > 0:
+                        if is_safety and self.retry_delay > 0:
                             time.sleep(self.retry_delay)
                     else:
                         if on_attempt:
@@ -312,11 +344,15 @@ def _is_safety_filter_error(exc: Exception) -> bool:
     return any(marker in text for marker in _SAFETY_MARKERS)
 
 
-def _is_retryable_provider_error(exc: Exception) -> bool:
+def _is_transient_transport_error(exc: Exception) -> bool:
     text = f"{type(exc).__name__}: {exc}".casefold()
-    if any(marker in text for marker in _NON_RETRYABLE_MARKERS):
+    if any(marker in text for marker in _NON_RETRYABLE_MARKERS) or _is_safety_filter_error(exc):
         return False
-    return _is_safety_filter_error(exc) or any(marker in text for marker in _TRANSIENT_MARKERS)
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+def _is_retryable_provider_error(exc: Exception) -> bool:
+    return _is_safety_filter_error(exc) or _is_transient_transport_error(exc)
 
 
 def _compact_schema(node: Any) -> Any:

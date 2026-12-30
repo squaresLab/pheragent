@@ -1,0 +1,19 @@
+name: test-claude-code-remaining-4
+model: anthropic/claude-sonnet-4.6
+trials: 1
+replay: false
+sandbox: false
+reflexion: false
+timeout: 2400
+tasks:
+  # 4 tasks that hit HTTP 402 credit exhaustion in test-claude-code-remaining-10 (completes 18/18)
+  - name: dhis2-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm/task.yaml
+  - name: mifos-fineract-k8s
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-k8s/task.yaml
+  - name: online-boutique-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-helm/task.yaml
+  - name: dhis2-ansible
+    task: src/pheragent/evaluation/tasks/test/dhis2-ansible/task.yaml
+variants:
+  claude-code: ["external:claude-code"]

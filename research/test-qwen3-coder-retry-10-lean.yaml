@@ -1,0 +1,33 @@
+name: test-qwen3-coder-retry-10-lean
+model: openrouter/qwen/qwen3-coder
+trials: 1
+replay: true
+replay_repairs: 2
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  # 10 sandboxed tasks that hit DeepInfra HTTP 429 or stream disconnect in test-qwen3-coder-16-lean
+  # Pair with existing research/test-qwen3-coder-ansible-2-lean.yaml to complete 18/18 cleanly
+  - name: ckan-compose
+    task: src/pheragent/evaluation/tasks/test/ckan-compose/task.yaml
+  - name: xroad-docker
+    task: src/pheragent/evaluation/tasks/test/xroad-docker/task.yaml
+  - name: bahmni-compose
+    task: src/pheragent/evaluation/tasks/test/bahmni-compose/task.yaml
+  - name: consul-compose
+    task: src/pheragent/evaluation/tasks/test/consul-compose/task.yaml
+  - name: openimis-compose
+    task: src/pheragent/evaluation/tasks/test/openimis-compose/task.yaml
+  - name: dhis2-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm/task.yaml
+  - name: mifos-fineract-k8s
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-k8s/task.yaml
+  - name: online-boutique-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-helm/task.yaml
+  - name: online-boutique-k8s-kustomize
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-kustomize/task.yaml
+  - name: keycloak-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/keycloak-k8s-helm/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]
