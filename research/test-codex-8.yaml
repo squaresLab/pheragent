@@ -1,0 +1,27 @@
+name: test-codex-8
+model: gpt-5.6-terra
+trials: 1
+replay: false
+sandbox: false
+reflexion: false
+timeout: 2400
+tasks:
+  # Stratified 8-task holdout slice spanning all 6 orchestration tools
+  - name: vaultwarden-docker
+    task: src/pheragent/evaluation/tasks/test/vaultwarden-docker/task.yaml
+  - name: xroad-docker
+    task: src/pheragent/evaluation/tasks/test/xroad-docker/task.yaml
+  - name: gitea-compose
+    task: src/pheragent/evaluation/tasks/test/gitea-compose/task.yaml
+  - name: dhis2-compose
+    task: src/pheragent/evaluation/tasks/test/dhis2-compose/task.yaml
+  - name: online-boutique-k8s-kustomize
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-kustomize/task.yaml
+  - name: keycloak-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/keycloak-k8s-helm/task.yaml
+  - name: voting-app-swarm
+    task: src/pheragent/evaluation/tasks/test/voting-app-swarm/task.yaml
+  - name: prometheus-ansible
+    task: src/pheragent/evaluation/tasks/test/prometheus-ansible/task.yaml
+variants:
+  codex: ["external:codex"]

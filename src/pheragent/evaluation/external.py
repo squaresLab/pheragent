@@ -838,6 +838,317 @@ def _guess_state_changing(command: str) -> bool:
     )
 
 
+def _build_codex_cmd(
+    _task: DeploymentTask, _workspace: Path, _output: Path, model: str, prompt: str
+) -> tuple[list[str], dict[str, str]]:
+    cmd = [
+        "codex",
+        "exec",
+        "--json",
+        "--model",
+        model,
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--skip-git-repo-check",
+        prompt,
+    ]
+    extra_env: dict[str, str] = {}
+    api_key = os.environ.get("CODEX_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if api_key:
+        extra_env["CODEX_API_KEY"] = api_key
+    return cmd, extra_env
+
+
+def _parse_codex_result(
+    output: Path, returncode: int | None, timed_out: bool, stdout_text: str, stderr_text: str
+) -> dict[str, Any]:
+    raw_path = output / "raw-events.jsonl"
+    raw_path.write_text(redact_secrets(stdout_text), encoding="utf-8")
+
+    turns: list[dict[str, Any]] = []
+    shells: list[dict[str, Any]] = []
+    usage = {
+        "requests": 0,
+        "input_tokens": 0,
+        "cached_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "total_tokens": 0,
+    }
+    turn_idx = 0
+    failed = False
+    last_reason = ""
+
+    for line in stdout_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        ev_type = str(event.get("type") or "")
+        if ev_type == "turn.started":
+            turn_idx += 1
+        elif ev_type == "item.completed":
+            item = event.get("item")
+            if not isinstance(item, dict):
+                continue
+            item_type = str(item.get("type") or "")
+            if item_type == "command_execution":
+                cmd_str = str(item.get("command") or "").strip()
+                if cmd_str:
+                    raw_code = item.get("exit_code")
+                    shells.append(
+                        {
+                            "iteration": max(1, turn_idx),
+                            "command": _split_shell_cmd(cmd_str),
+                            "exit_code": int(raw_code) if raw_code is not None else None,
+                            "state_changing": _guess_state_changing(cmd_str),
+                        }
+                    )
+            elif item_type in {"agent_message", "message"}:
+                text = str(item.get("text") or _message_text(item.get("content"))).strip()
+                if text:
+                    last_reason = text
+        elif ev_type == "turn.completed":
+            raw_u = event.get("usage")
+            if isinstance(raw_u, dict):
+                inp = int(raw_u.get("input_tokens") or 0)
+                cached = int(
+                    raw_u.get("cached_input_tokens") or raw_u.get("cached_tokens") or 0
+                )
+                out = int(raw_u.get("output_tokens") or 0)
+                reasoning = int(
+                    raw_u.get("reasoning_output_tokens") or raw_u.get("reasoning_tokens") or 0
+                )
+                step_u = {
+                    "input_tokens": inp,
+                    "cached_tokens": cached,
+                    "output_tokens": out,
+                    "reasoning_tokens": reasoning,
+                    "total_tokens": inp + out,
+                }
+                for key, val in step_u.items():
+                    usage[key] += val
+                usage["requests"] += 1
+                turns.append({"iteration": max(1, turn_idx), "command": [], "usage": step_u})
+        elif ev_type in {"turn.failed", "error"}:
+            failed = True
+            err_obj = event.get("error")
+            msg = err_obj.get("message") if isinstance(err_obj, dict) else event.get("message")
+            if msg:
+                last_reason = str(msg)
+
+    if timed_out:
+        status = "FAILED"
+        reason = "codex timed out before finishing"
+    elif returncode == 0 and not failed:
+        status = "SUCCESS"
+        reason = last_reason or "codex completed"
+    else:
+        status = "FAILED"
+        tail = (stderr_text.strip().splitlines() or [f"exit code {returncode}"])[-1]
+        reason = last_reason or f"codex failed: {tail}"
+
+    return {
+        "status": status,
+        "reason": reason[:1000],
+        "cycles": max(turn_idx, len(turns), len(shells)),
+        "usage": usage,
+        "cost_usd": None,
+        "turns": turns,
+        "shells": shells,
+    }
+
+
+def _build_claude_code_cmd(
+    _task: DeploymentTask, _workspace: Path, _output: Path, model: str, prompt: str
+) -> tuple[list[str], dict[str, str]]:
+    cmd = [
+        "claude",
+        "-p",
+        prompt,
+        "--model",
+        model,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--dangerously-skip-permissions",
+    ]
+    extra_env: dict[str, str] = {}
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY")
+    direct_anthropic = os.environ.get("ANTHROPIC_API_KEY")
+    if openrouter_key and (not direct_anthropic or "/" in model):
+        extra_env["ANTHROPIC_BASE_URL"] = os.environ.get(
+            "ANTHROPIC_BASE_URL", "https://openrouter.ai/api"
+        )
+        extra_env["ANTHROPIC_AUTH_TOKEN"] = openrouter_key
+        extra_env["ANTHROPIC_API_KEY"] = ""
+        extra_env["ANTHROPIC_MODEL"] = model
+        extra_env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
+    return cmd, extra_env
+
+
+def _anthropic_usage_dict(raw_u: Any) -> dict[str, int]:
+    """Normalize Anthropic usage so input_tokens includes cache read/write (matching OpenAI)."""
+    if not isinstance(raw_u, dict):
+        return {
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+        }
+    base_in = int(raw_u.get("input_tokens") or 0)
+    cache_read = int(raw_u.get("cache_read_input_tokens") or 0)
+    cache_write = int(raw_u.get("cache_creation_input_tokens") or 0)
+    gross_in = base_in + cache_read + cache_write
+    out = int(raw_u.get("output_tokens") or 0)
+    return {
+        "input_tokens": gross_in,
+        "cached_tokens": cache_read,
+        "output_tokens": out,
+        "reasoning_tokens": 0,
+        "total_tokens": gross_in + out,
+    }
+
+
+def _parse_claude_code_result(
+    output: Path, returncode: int | None, timed_out: bool, stdout_text: str, stderr_text: str
+) -> dict[str, Any]:
+    raw_path = output / "raw-events.jsonl"
+    raw_path.write_text(redact_secrets(stdout_text), encoding="utf-8")
+
+    turns: list[dict[str, Any]] = []
+    shells: list[dict[str, Any]] = []
+    by_tool_id: dict[str, dict[str, Any]] = {}
+    step_usage_sum = {
+        "requests": 0,
+        "input_tokens": 0,
+        "cached_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "total_tokens": 0,
+    }
+    result_usage: dict[str, int] | None = None
+    cost_usd: float | None = None
+    num_turns = 0
+    turn_idx = 0
+    result_event: dict[str, Any] | None = None
+    last_reason = ""
+
+    for line in stdout_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        ev_type = str(event.get("type") or "")
+        if ev_type == "assistant":
+            turn_idx += 1
+            msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            step_u = _anthropic_usage_dict(msg.get("usage"))
+            if step_u["total_tokens"] > 0:
+                for key, val in step_u.items():
+                    step_usage_sum[key] += val
+                step_usage_sum["requests"] += 1
+                turns.append({"iteration": turn_idx, "command": [], "usage": step_u})
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "tool_use" and str(block.get("name") or "") in {
+                    "Bash",
+                    "bash",
+                    "execute_bash",
+                }:
+                    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                    cmd_str = str(inp.get("command") or "").strip()
+                    if cmd_str:
+                        entry = {
+                            "iteration": turn_idx,
+                            "command": _split_shell_cmd(cmd_str),
+                            "exit_code": None,
+                            "state_changing": _guess_state_changing(cmd_str),
+                        }
+                        shells.append(entry)
+                        tool_id = str(block.get("id") or "")
+                        if tool_id:
+                            by_tool_id[tool_id] = entry
+                elif btype == "text" and block.get("text"):
+                    last_reason = str(block["text"]).strip()
+        elif ev_type == "user":
+            msg = event.get("message") if isinstance(event.get("message"), dict) else {}
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                target = by_tool_id.get(str(block.get("tool_use_id") or ""))
+                if target is not None and target["exit_code"] is None:
+                    target["exit_code"] = 1 if block.get("is_error") else 0
+        elif ev_type == "result":
+            result_event = event
+            num_turns = int(event.get("num_turns") or 0)
+            raw_cost = event.get("total_cost_usd")
+            if isinstance(raw_cost, int | float) and raw_cost > 0:
+                cost_usd = round(float(raw_cost), 6)
+            res_u = _anthropic_usage_dict(event.get("usage"))
+            if res_u["total_tokens"] > 0:
+                result_usage = {
+                    "requests": max(step_usage_sum["requests"], num_turns, 1),
+                    **res_u,
+                }
+            if event.get("result"):
+                last_reason = str(event["result"]).strip()
+
+    usage = result_usage if result_usage is not None else step_usage_sum
+    if result_usage is not None and not turns:
+        turns.append(
+            {
+                "iteration": max(1, num_turns),
+                "command": [],
+                "usage": {k: v for k, v in result_usage.items() if k != "requests"},
+            }
+        )
+
+    if timed_out:
+        status = "FAILED"
+        reason = "claude-code timed out before finishing"
+    elif result_event is not None:
+        is_err = bool(result_event.get("is_error"))
+        subtype = str(result_event.get("subtype") or "")
+        if not is_err and not subtype.startswith("error"):
+            status = "SUCCESS"
+            reason = last_reason or "claude-code completed"
+        else:
+            status = "FAILED"
+            reason = last_reason or f"claude-code failed ({subtype or 'error'})"
+    elif returncode == 0:
+        status = "SUCCESS"
+        reason = last_reason or "claude-code completed"
+    else:
+        status = "FAILED"
+        tail = (stderr_text.strip().splitlines() or [f"exit code {returncode}"])[-1]
+        reason = last_reason or f"claude-code failed: {tail}"
+
+    return {
+        "status": status,
+        "reason": reason[:1000],
+        "cycles": max(num_turns, turn_idx, len(shells)),
+        "usage": usage,
+        "cost_usd": cost_usd,
+        "turns": turns,
+        "shells": shells,
+    }
+
+
 _ADAPTERS: dict[str, ExternalAdapter] = {
     "mini-swe-agent": ExternalAdapter(
         name="mini-swe-agent",
@@ -852,5 +1163,19 @@ _ADAPTERS: dict[str, ExternalAdapter] = {
         install_hint="uv tool install --with authlib openhands --python 3.12",
         build_command=_build_openhands_cmd,
         parse_result=_parse_openhands_result,
+    ),
+    "codex": ExternalAdapter(
+        name="codex",
+        binary="codex",
+        install_hint="npm install -g @openai/codex",
+        build_command=_build_codex_cmd,
+        parse_result=_parse_codex_result,
+    ),
+    "claude-code": ExternalAdapter(
+        name="claude-code",
+        binary="claude",
+        install_hint="npm install -g @anthropic-ai/claude-code",
+        build_command=_build_claude_code_cmd,
+        parse_result=_parse_claude_code_result,
     ),
 }

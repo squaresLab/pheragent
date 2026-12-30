@@ -374,3 +374,170 @@ def test_runner_dispatches_external_agent_end_to_end(
     re_eval = evaluate_run(out_dir / "mini-swe-agent__demo__t1", verify=False, replay=False)
     assert re_eval.cost_usd == 0.01
     assert re_eval.total_tokens == 1100
+
+
+def test_parse_codex_jsonl_extracts_commands_and_cached_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert external.parse_external_variant(["external:codex"]) == "codex"
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-codex")
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    task_path = _write_task(tmp_path / "task", tmp_path / "repo")
+    task = external.DeploymentTask.model_validate(external.load_yaml(task_path))
+
+    cmd, extra_env = external._build_codex_cmd(task, tmp_path, tmp_path, "gpt-5.6-terra", "deploy")
+    assert cmd[:4] == ["codex", "exec", "--json", "--model"]
+    assert "gpt-5.6-terra" in cmd
+    assert "--dangerously-bypass-approvals-and-sandbox" in cmd
+    assert extra_env["CODEX_API_KEY"] == "sk-test-codex"
+
+    events = [
+        {"type": "thread.started", "thread_id": "thr_1"},
+        {"type": "turn.started"},
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "item_1",
+                "type": "command_execution",
+                "command": "ls -la",
+                "exit_code": 0,
+                "status": "completed",
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "item_2",
+                "type": "command_execution",
+                "command": "touch ready.txt",
+                "exit_code": 0,
+                "status": "completed",
+            },
+        },
+        {
+            "type": "turn.completed",
+            "usage": {
+                "input_tokens": 2000,
+                "cached_input_tokens": 1200,
+                "output_tokens": 150,
+                "reasoning_output_tokens": 40,
+            },
+        },
+        {
+            "type": "item.completed",
+            "item": {"id": "item_3", "type": "agent_message", "text": "Deployment verified."},
+        },
+    ]
+    stdout_text = "\n".join(json.dumps(e) for e in events) + "\n"
+    out = tmp_path / "codex-out"
+    out.mkdir()
+    parsed = external._parse_codex_result(out, 0, False, stdout_text, "")
+
+    assert parsed["status"] == "SUCCESS"
+    assert parsed["reason"] == "Deployment verified."
+    assert parsed["usage"] == {
+        "requests": 1,
+        "input_tokens": 2000,
+        "cached_tokens": 1200,
+        "output_tokens": 150,
+        "reasoning_tokens": 40,
+        "total_tokens": 2150,
+    }
+    assert len(parsed["shells"]) == 2
+    assert parsed["shells"][0]["state_changing"] is False
+    assert parsed["shells"][1]["state_changing"] is True
+    assert parsed["shells"][1]["exit_code"] == 0
+
+
+def test_claude_code_openrouter_env_and_stream_json_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert external.parse_external_variant(["external:claude-code"]) == "claude-code"
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-test")
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    task_path = _write_task(tmp_path / "task", tmp_path / "repo")
+    task = external.DeploymentTask.model_validate(external.load_yaml(task_path))
+
+    cmd, extra_env = external._build_claude_code_cmd(
+        task, tmp_path, tmp_path, "anthropic/claude-sonnet-4.6", "deploy"
+    )
+    assert cmd[:3] == ["claude", "-p", "deploy"]
+    assert "--output-format" in cmd
+    assert "stream-json" in cmd
+    assert "--dangerously-skip-permissions" in cmd
+    assert extra_env["ANTHROPIC_BASE_URL"] == "https://openrouter.ai/api"
+    assert extra_env["ANTHROPIC_AUTH_TOKEN"] == "sk-or-v1-test"
+    assert extra_env["ANTHROPIC_API_KEY"] == ""
+    assert extra_env["ANTHROPIC_MODEL"] == "anthropic/claude-sonnet-4.6"
+
+    stream = [
+        {"type": "system", "subtype": "init"},
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "Bash",
+                        "input": {"command": "touch ready.txt"},
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 200,
+                    "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 300,
+                    "output_tokens": 80,
+                },
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": "",
+                        "is_error": False,
+                    }
+                ]
+            },
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "num_turns": 2,
+            "total_cost_usd": 0.0315,
+            "result": "Verified ready.txt.",
+            "usage": {
+                "input_tokens": 250,
+                "cache_read_input_tokens": 1500,
+                "cache_creation_input_tokens": 300,
+                "output_tokens": 120,
+            },
+        },
+    ]
+    out = tmp_path / "claude-out"
+    out.mkdir()
+    parsed = external._parse_claude_code_result(
+        out, 0, False, "\n".join(json.dumps(e) for e in stream) + "\n", ""
+    )
+
+    assert parsed["status"] == "SUCCESS"
+    assert parsed["cost_usd"] == 0.0315
+    assert parsed["cycles"] == 2
+    assert parsed["usage"] == {
+        "requests": 2,
+        "input_tokens": 2050,
+        "cached_tokens": 1500,
+        "output_tokens": 120,
+        "reasoning_tokens": 0,
+        "total_tokens": 2170,
+    }
+    assert len(parsed["shells"]) == 1
+    assert parsed["shells"][0]["command"] == ["touch", "ready.txt"]
+    assert parsed["shells"][0]["exit_code"] == 0
+    assert parsed["shells"][0]["state_changing"] is True
