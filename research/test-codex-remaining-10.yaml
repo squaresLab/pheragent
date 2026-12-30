@@ -1,0 +1,31 @@
+name: test-codex-remaining-10
+model: gpt-5.6-terra
+trials: 1
+replay: false
+sandbox: false
+reflexion: false
+timeout: 2400
+tasks:
+  # Remaining 10 single-host holdout tasks (completes 18/18 with test-codex-8.yaml)
+  - name: nocodb-compose
+    task: src/pheragent/evaluation/tasks/test/nocodb-compose/task.yaml
+  - name: mifos-fineract-compose
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-compose/task.yaml
+  - name: ckan-compose
+    task: src/pheragent/evaluation/tasks/test/ckan-compose/task.yaml
+  - name: bahmni-compose
+    task: src/pheragent/evaluation/tasks/test/bahmni-compose/task.yaml
+  - name: consul-compose
+    task: src/pheragent/evaluation/tasks/test/consul-compose/task.yaml
+  - name: openimis-compose
+    task: src/pheragent/evaluation/tasks/test/openimis-compose/task.yaml
+  - name: dhis2-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm/task.yaml
+  - name: mifos-fineract-k8s
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-k8s/task.yaml
+  - name: online-boutique-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-helm/task.yaml
+  - name: dhis2-ansible
+    task: src/pheragent/evaluation/tasks/test/dhis2-ansible/task.yaml
+variants:
+  codex: ["external:codex"]
