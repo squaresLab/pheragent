@@ -110,38 +110,31 @@ def _report_shell_step(
     result: dict,
     *,
     command: list[str] | None = None,
+    batched: bool = False,
 ) -> None:
     status = result.get("status", "")
     execution = result.get("execution", {})
     ok = status == "succeeded"
     warn = status in {"dry_run", "approval_required", "declined"}
     exit_code = execution.get("exit_code")
-    meta = None
-    if execution.get("timed_out"):
-        meta = "timed out"
-    elif not ok and exit_code is not None:
-        meta = f"exit {exit_code}"
-    elif not ok and status:
-        meta = status.replace("_", " ")
-    active_command = result.get("command") or command or decision.command
-    cmd_text = redact_secrets(shlex.join(active_command))
-    summary = redact_secrets(decision.reason) or cmd_text
+    meta = (
+        "timed out"
+        if execution.get("timed_out")
+        else (
+            f"exit {exit_code}"
+            if not ok and exit_code is not None
+            else (status.replace("_", " ") if not ok and status else None)
+        )
+    )
+    cmd_text = redact_secrets(shlex.join(result.get("command") or command or decision.command))
+    summary = f"$ {cmd_text}" if batched else (redact_secrets(decision.reason) or cmd_text)
     detail = None
     if not ok:
-        raw_err = next(
-            (
-                str(field)
-                for field in (
-                    execution.get("stderr"),
-                    execution.get("stdout"),
-                    result.get("reason"),
-                )
-                if field
-            ),
-            "",
+        raw_err = str(
+            execution.get("stderr") or execution.get("stdout") or result.get("reason") or ""
         )
-        tail_lines = [line for line in redact_secrets(raw_err).splitlines() if line.strip()][-5:]
-        detail = "\n".join([f"$ {cmd_text}", *tail_lines])
+        tail = [line for line in redact_secrets(raw_err).splitlines() if line.strip()][-5:]
+        detail = "\n".join(tail if batched else [f"$ {cmd_text}", *tail]) or None
     console.step(
         iteration,
         max_cycles,
@@ -149,6 +142,7 @@ def _report_shell_step(
         summary,
         ok=ok,
         warn=warn,
+        substep=batched,
         duration=execution.get("duration_seconds"),
         meta=meta,
         detail=detail,
@@ -229,6 +223,16 @@ def _execute_shell_turn(
     for component in active_components:
         component.before_shell(ctx)
 
+    batched = len(commands) > 1
+    if batched and decision.reason:
+        console.step(
+            ctx.iteration,
+            task.budgets.max_cycles,
+            "shell",
+            redact_secrets(decision.reason),
+            info=True,
+        )
+
     latest_feedback: dict = {}
     for step_index, cmd in enumerate(commands, start=1):
         remaining = deadline - time.monotonic()
@@ -236,7 +240,7 @@ def _execute_shell_turn(
             break
         log_name = (
             f"{ctx.iteration:04d}.log"
-            if len(commands) == 1
+            if not batched
             else f"{ctx.iteration:04d}-{step_index:02d}.log"
         )
         result = execute_command(
@@ -254,7 +258,14 @@ def _execute_shell_turn(
                 event, iteration=_iteration, **data
             ),
         )
-        _report_shell_step(ctx.iteration, task.budgets.max_cycles, decision, result, command=cmd)
+        _report_shell_step(
+            ctx.iteration,
+            task.budgets.max_cycles,
+            decision,
+            result,
+            command=cmd,
+            batched=batched,
+        )
         extra_fields: dict = {}
         for component in active_components:
             component.after_shell(ctx, decision, result, extra_fields)

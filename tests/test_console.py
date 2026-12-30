@@ -175,3 +175,49 @@ def test_run_suite_keeps_stdout_pure_and_writes_ui_to_stderr(
     assert "Suite: stdout-purity" in captured.err
     assert "Run installer" in captured.err
     assert "VERIFIED PASS" in captured.err
+
+
+def test_batched_shell_turn_prints_reason_once_with_command_substeps(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pheragent.deployment.agent import run_deployment_agent
+    from pheragent.deployment.history import RunHistory
+
+    repo = tmp_path / "app"
+    repo.mkdir()
+    (repo / "README.md").write_text("demo\n", encoding="utf-8")
+    task_file = tmp_path / "task.yaml"
+    task_file.write_text(
+        f"task:\n  objective: Inspect repo\nsources:\n  repositories: [{repo}]\n"
+        "environment:\n  type: shell\nbudgets:\n  max_cycles: 4\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "run"
+
+    def decide(_payload: dict, iteration: int):
+        if iteration == 1:
+            return (
+                Decision(
+                    action="shell",
+                    reason="Inspect workspace and README",
+                    commands=[["ls"], ["cat", "app/README.md"]],
+                ),
+                {"total_tokens": 20},
+            )
+        ok_seq = [
+            e["sequence"]
+            for e in RunHistory(out_dir).events()
+            if e["event"] == "shell_result" and e.get("exit_code") == 0
+        ][-1]
+        return (
+            Decision(action="finish", reason="Done", deployed=True, verification_events=[ok_seq]),
+            {"total_tokens": 10},
+        )
+
+    report = run_deployment_agent(task_file, out_dir, execute=True, decide=decide)
+    assert report["status"] == "SUCCESS"
+    err = capsys.readouterr().err
+    assert err.count("Inspect workspace and README") == 1
+    assert "● shell   Inspect workspace and README" in err
+    assert "✓ $ ls" in err
+    assert "✓ $ cat app/README.md" in err

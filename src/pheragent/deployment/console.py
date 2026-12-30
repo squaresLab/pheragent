@@ -202,12 +202,14 @@ class Console:
         *,
         ok: bool = True,
         warn: bool = False,
+        info: bool = False,
+        substep: bool = False,
         duration: float | None = None,
         meta: str | None = None,
         detail: str | None = None,
         log_path: str | Path | None = None,
     ) -> None:
-        level = "ok" if ok else ("warn" if warn else "error")
+        level = "info" if info else ("ok" if ok else ("warn" if warn else "error"))
         glyph, color = _LEVEL_STYLE[level]
         digits = max(2, len(str(max_cycles)))
         counter = f"[{cycle:>{digits}}/{max_cycles}]"
@@ -215,18 +217,20 @@ class Console:
         duration_text = format_duration(duration) if duration is not None else None
         notes = [part for part in (meta, duration_text) if part]
         suffix = f" ({' · '.join(notes)})" if notes else ""
-        prefix_len = len(counter) + 1 + 1 + 1 + len(tag) + 2
+        if substep:
+            prefix = f"{' ' * (len(counter) + 1)}{self._paint(glyph, color)} "
+            prefix_len = len(counter) + 3
+        else:
+            prefix = (
+                f"{self._paint(counter, _DIM)} "
+                f"{self._paint(glyph, color)} "
+                f"{self._paint(tag, _BOLD)}  "
+            )
+            prefix_len = len(counter) + len(tag) + 5
         summary_limit = max(12, self._width() - prefix_len - len(suffix) - 1)
         clean_summary = _truncate(_clean_line(summary), summary_limit)
-        line = (
-            f"{self._paint(counter, _DIM)} "
-            f"{self._paint(glyph, color)} "
-            f"{self._paint(tag, _BOLD)}  "
-            f"{clean_summary}"
-            f"{self._paint(suffix, _DIM)}\n"
-        )
-        self._write(line)
-        if not ok:
+        self._write(f"{prefix}{clean_summary}{self._paint(suffix, _DIM)}\n")
+        if not ok and not info:
             indent = " " * (len(counter) + 3)
             line_limit = max(20, self._width() - len(indent) - 1)
             if detail:
