@@ -1324,6 +1324,73 @@ def test_replay_diagnostics_captures_workspace_log_tails_on_failure(tmp_path: Pa
     assert "secret1234567890" not in outcome.error
 
 
+def test_runbook_header_loads_unset_defaults_from_config_env_example(tmp_path: Path) -> None:
+    import subprocess
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    history = RunHistory(run_dir)
+    history.append("sources_acquired", sources={"sources": []})
+    task = DeploymentTask.model_validate(
+        {
+            "task": {"objective": "Deploy demo"},
+            "sources": {"repositories": ["demo"]},
+            "environment": {"type": "shell"},
+        }
+    )
+    (run_dir / "config.env.example").write_text(
+        "# defaults\n"
+        "VOTE_PORT=5000\n"
+        "RESULT_PORT=5001\n"
+        "XROAD_IMAGE_TAG=\n"
+        'export GITEA_URL="http://localhost:3000/"\n',
+        encoding="utf-8",
+    )
+    header_lines, gaps = history.runbook_header(task)
+    assert gaps == []
+    script = run_dir / "runbook.sh"
+    script.write_text(
+        "\n".join(header_lines)
+        + '\nprintf "%s|%s|%s|%s\\n" "$VOTE_PORT" "$RESULT_PORT" "$XROAD_IMAGE_TAG" "$GITEA_URL"\n',
+        encoding="utf-8",
+    )
+
+    # 1. Default replay (no config.env): fills all unset defaults without tripping set -u.
+    res1 = subprocess.run(
+        ["sh", str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert res1.stdout.strip() == "5000|5001||http://localhost:3000/"
+
+    # 2. staging.env override wins while unspecified vars keep config.env.example defaults.
+    staging = tmp_path / "staging.env"
+    staging.write_text("VOTE_PORT=15000\nXROAD_IMAGE_TAG=v2\n", encoding="utf-8")
+    res2 = subprocess.run(
+        ["sh", str(script), str(staging)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    assert res2.returncode == 0, res2.stderr
+    assert res2.stdout.strip() == "15000|5001|v2|http://localhost:3000/"
+
+    # 3. Caller environment variable is NOT clobbered by config.env.example.
+    res3 = subprocess.run(
+        ["sh", str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": "/usr/bin:/bin", "RESULT_PORT": "15001", "XROAD_IMAGE_TAG": ""},
+    )
+    assert res3.returncode == 0, res3.stderr
+    assert res3.stdout.strip() == "5000|15001||http://localhost:3000/"
+
+
 
 
 

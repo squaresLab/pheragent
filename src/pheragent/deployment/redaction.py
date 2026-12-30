@@ -72,20 +72,44 @@ def redact_secrets(text: str) -> str:
     return _AWS_ACCESS_KEY_PATTERN.sub("[REDACTED ACCESS KEY]", redacted)
 
 
+_NON_SECRET_LITERALS = frozenset({"true", "false", "none", "null", "0", "1"})
+# Keys ending in _file/_path/_dir hold filesystem paths (e.g. Docker *_FILE), not secret values.
+_PATH_KEY_PATTERN = re.compile(r"(?i)[_-](?:file|path|dir)[ \t]*[:=][ \t]*$")
+# Unquoted code expressions (e.g., `urllib.parse.quote(...)`, `os.environ['PW']`, `sys.argv[1]`)
+# that transform or read runtime values rather than embedding a secret literal.
+_CODE_EXPR_PATTERN = re.compile(
+    r"^(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?:\(.*\)|\[.*\])"
+    r"|[A-Za-z_][A-Za-z0-9_]*\[[^\]]+\])$"
+)
+
+
 def _is_non_literal(value: str) -> bool:
     return bool(
         _REFERENCE_PATTERN.fullmatch(value) or _RUNTIME_GENERATOR_PATTERN.fullmatch(value)
     )
 
 
+def _is_unquoted_code_value(raw: str) -> bool:
+    if not raw or raw[0] in "\"'" or raw[-1] in "\"'":
+        return False
+    return raw.lower() in _NON_SECRET_LITERALS or bool(_CODE_EXPR_PATTERN.fullmatch(raw))
+
+
 def _replace_key_value(match: re.Match[str]) -> str:
-    value = match.group("value").strip().strip("\"'")
+    if _PATH_KEY_PATTERN.search(match.group("prefix")):
+        return match.group(0)
+    raw = match.group("value").strip()
+    if _is_unquoted_code_value(raw):
+        return match.group(0)
+    value = raw.strip("\"'")
     if not value or _is_non_literal(value):
         return match.group(0)
     return f"{match.group('prefix')}[REDACTED]{match.group('suffix')}"
 
 
 def _replace_flag(match: re.Match[str]) -> str:
+    if _PATH_KEY_PATTERN.search(match.group("prefix")):
+        return match.group(0)
     value = match.group("value").strip().strip("\"'")
     if _is_non_literal(value):
         return match.group(0)

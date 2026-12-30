@@ -80,3 +80,29 @@ def test_redaction_redacts_inline_env_secret_without_truncating_command() -> Non
     assert redact_secrets("MINIO_ROOT_PASSWORD=$(echo hardcoded-secret)") == (
         "MINIO_ROOT_PASSWORD=[REDACTED]"
     )
+
+
+def test_redaction_preserves_unquoted_code_expressions_and_booleans() -> None:
+    snippet = "\n".join(
+        (
+            "password_found = False",
+            "password_found = True",
+            "password_count = 0",
+            "ckan_password = urllib.parse.quote(value('CKAN_DB_PASSWORD'), safe='')",
+            "db_password = os.environ['DB_PASSWORD']",
+            "token = sys.argv[1]",
+        )
+    )
+    assert redact_secrets(snippet) == snippet
+    # Quoted or literal assignments must still be redacted.
+    assert redact_secrets('password_found = "True"') == "password_found = [REDACTED]"
+    assert redact_secrets("ckan_password = hunter2") == "ckan_password = [REDACTED]"
+    # Path/file variables hold filesystem locations, not secret values.
+    paths = "\n".join(
+        (
+            'password_file="$WORKSPACE/.keycloak-admin-password.$$"',
+            "POSTGRES_PASSWORD_FILE=/run/secrets/db_password",
+            "token_path: /var/run/secrets/token",
+        )
+    )
+    assert redact_secrets(paths) == paths

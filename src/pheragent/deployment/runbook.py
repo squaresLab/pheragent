@@ -38,12 +38,18 @@ _CONTINUE_PROMPT = (
 )
 
 _FALLBACK_INSTRUCTIONS = (
-    'Distill the deployment trace into JSON {"script": "<POSIX sh body>", "config_env": "..."} '
-    'inside "$WORKSPACE" (#!/bin/sh, set -eu, ensure_secret VAR, shallow single-commit Git '
-    "checkouts with no tags, KUBECONFIG/KUBE_CONTEXT, inputs, and acceptance checks are already "
-    "handled outside your script). Group steps into numbered phases with `# WHY:` comments on "
-    "non-obvious workarounds, portable edits (avoid GNU-only `sed -i`), and bounded readiness "
-    "waits; never hardcode secrets or [REDACTED]."
+    'Distill the deployment trace into JSON {"script": "<POSIX sh body>", '
+    '"config_env": "<config.env.example text>"} reproducing this deployment cleanly on a fresh '
+    'target inside "$WORKSPACE". Already handled outside your script: #!/bin/sh, set -eu, '
+    "optional CONFIG_FILE and config.env.example default loading, SECRETS_FILE with "
+    "`ensure_secret VAR` (reuses or generates+saves 0600 secrets idempotently), shallow "
+    "single-commit Git checkouts (no tags), KUBECONFIG/KUBE_CONTEXT, declared inputs, and final "
+    "acceptance checks. Group steps into numbered phases with `# WHY:` comments on non-obvious "
+    "workarounds, call `ensure_secret VAR` for any generated/missing database or app secret "
+    "(NEVER fail with `${VAR:?}` for generated secrets and never hardcode secrets or [REDACTED]), "
+    'use `"$KUBE_CONTEXT"` for Kubernetes context flags, keep edits macOS- and Linux-portable '
+    "(avoid GNU-only `sed -i`), wait for all deployed services and endpoints to become ready "
+    "before exiting, and put parameterized non-secret knobs with defaults in `config_env`."
 )
 
 _HANDOVER_PROMPT = (

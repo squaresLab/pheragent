@@ -40,22 +40,28 @@ Goal: Replace the outdated v0.2 holdout comparison (`test-single-host-14`) with 
   - **`OpenHands` (18 tasks merged):** `14/18 (77.8%)` (`3` deploy FPs in the 8 delta tasks alone: `dhis2-ansible`, `dhis2-k8s-helm`, `xroad-docker`; no replay; \$0.43/task avg on 8 delta tasks).
 - [ ] **1C. *(Optional high-value)* Baseline consistency (`pass^3`) on 6 hard tasks**
   - Run `mini-SWE-agent` (`k = 3`) on 6 challenging holdout tasks (e.g., `dhis2-compose`, `dhis2-k8s-helm`, `mifos-fineract-compose`, `mifos-fineract-k8s`, `bahmni-compose`, `keycloak-k8s-helm`) to report empirical baseline `pass^3` directly alongside HerAgent `pass^3` and `replay^3`.
+- [ ] **1D. Frontier Commercial Coding Agents (`Codex CLI` & `Claude Code`) on stratified 6–8 task holdout slice**
+  - Directly answers the #1 reviewer/colleague question (*"why not just use Codex or Claude Code?"*).
+  - Evaluate **Codex CLI** and **Claude Code** (`k = 1`, optionally `k = 3` on a subset) on the same stratified 6–8 holdout tasks (`vaultwarden-docker`, `xroad-docker`, `gitea-compose`, `dhis2-compose`/`openimis-compose`, `online-boutique-k8s-kustomize`, `keycloak-k8s-helm`, `voting-app-swarm`, `prometheus-ansible`).
+  - Compare: raw vs. policy-compliant verified success, silent false positives, token/dollar cost, wall-clock time, and absence of clean-reset-verified deterministic `runbook.sh` replay. Even matching their raw deployment accuracy while adding `93.6%` zero-LLM replay + hard runtime boundaries + lower amortized cost is a decisive win.
 
-### Phase 2 — Replay Determinism, Portability, & Compiler Generalization *(Weeks 2–3, Low API Cost)*
+### Phase 2 — Replay Determinism, Portability, & Compiler Generalization *(COMPLETED 2026-12-30)*
 Goal: Empirically prove the core Systems thesis that compiled runbooks are deterministic, idempotent, portable across environments, and agent-agnostic.
 
-- [ ] **2A. Repeat determinism (`replay^3`) & idempotent re-run**
-  - Replay every passing `runbook.sh` from Phase 1A **3 times** from clean reset (`0` LLM tokens) and **1 time** on an already-deployed host (confirming `ensure_secret` preserves secrets and does not break running DBs).
-- [ ] **2B. Cross-environment portability (`config.env` transfer)**
-  - Select 6–8 verified holdout runbooks (Compose + K8s Helm/Kustomize) and replay them with a modified `config.env` onto a **different target** (new `kind` cluster context, different namespace, different host port, or fresh VM) at **0 LLM tokens**.
-- [ ] **2C. Compilation ablation & agent-agnostic compiler test**
-  - On Phase 1A holdout runs, compare (i) static log extraction (`history.runbook`) vs. (ii) 1st-pass KV-cached LLM synthesis vs. (iii) synthesis + `k = 2` execution-grounded repair.
-  - Run our runbook compiler + `k = 2` repair loop on 6–8 verified `mini-SWE-agent` trajectories to directly answer *"why not bolt this onto mini-SWE-agent?"*
-- [ ] **2D. Cross-trial synthesized runbook variance (`t1` vs. `t2` vs. `t3`) *(0 extra LLM tokens)***
-  - Compare the 3 compiled `runbook.sh` bodies (excluding fixed header/footer, comments, and blank lines) produced across `k = 3` trials of each Phase 1A task:
-    - **Structural/lexical divergence:** executable line/command counts and pairwise edit/Jaccard similarity across `(t1, t2, t3)`.
-    - **Operational divergence:** whether all 3 trials chose the same deployment route (chart/Compose file/pinned image), parameterized the same `config.env` knobs, and achieved similar replay latency.
-    - **Variance vs. determinism contrast:** contrast cross-trial synthesis variance against within-script `replay^3` determinism from Phase 2A.
+- [x] **2A. Repeat determinism (`replay^3`) & idempotent re-run** (`phase2-replay-properties-20261230T024914Z.json` + `phase2-replay-properties-20261230T063906Z.json`):
+  - **Clean 7-task suite** (Docker, Compose, K8s Helm incl. 4 DPGs: `vaultwarden`, `gitea`, `nocodb`, `consul`, `mifos-fineract`, `keycloak`, `dhis2`):
+    - **`replay^3` determinism:** **`21/21` (`100%`)** clean-reset replays passed (`7/7` tasks perfect `3/3`).
+    - **Idempotent 2× re-run:** **`7/7` (`100%`)** passed without teardown; **`5/5` (`100%`)** apps using `ensure_secret` preserved identical `.secrets.env` SHA-256 digests; clean Helm `Rev 1→2` upgrades; 2nd run **`2.6×–79×` faster**.
+    - **Host boundary noted (`voting-app-swarm`, 8th task):** Failed `0/3` locally (passed `4.1s` on AWS EC2) because the local Docker Swarm ingress mesh stalled `curl http://localhost:5000/` with all 5 services running — motivating bounded probe timeouts (`curl --max-time`).
+- [x] **2B. Cross-environment portability (`config.env` transfer, 0 LLM tokens):**
+  - **`6/6` (`100%`)** clean transfers passed at \$0 LLM cost: **`4/4` zero-edit transfers** (`consul-compose` → `consulstaging`, `mifos-fineract-compose` → `fineractstaging`, `keycloak-k8s-helm` → 2nd cluster `kind-staging` in `100s`, `dhis2-k8s-helm` → 2nd cluster `kind-staging` in `373s`) + **`2/2` port-override transfers** (`vaultwarden` `8082→18082`, `gitea` `3000→13000`).
+- [x] **2C. Execution-time failure taxonomy & agent-agnostic compiler study** (`phase2-3-agent-agnostic-v2/report.json`, 8 matched holdout tasks × 3 arms = 24 runs, fixed `gpt-5.6-terra` trace-compiler + `k = 2` repair, `0` secret leaks):
+  - **Session vs. Trace ablation (same 8 HerAgent runs):** `heragent-session` (KV-cached dialogue) **`7/8` (87.5%) → `8/8` (100%)** (`2,000` uncached in, `87.3%` cached, `1,728` out) strictly dominates `heragent-trace` (decoupled) **`4/8` (50.0%) → `7/8` (87.5%)** (`7,925` in [`4.0×`], `6,954` out [`4.0×`], `14.9k` total).
+  - **External agent compilation (fixed trace-compiler, `k = 2`):** `mini-swe-trace` **`2/8` → `6/8` (75.0%)** (`2/2/2/2` repairs, `30.4k` tok, `5.1` knobs, `73.4s` med replay); `openhands-trace` **`5/8` → `5/8` (62.5%)** (`5/0/0/3` bimodal — clean runs pass 1st try, exploratory detours resist repair; `27.1k` tok, `5.1` knobs, `80.1s` med replay); `heragent-trace` **`4/8` → `7/8` (87.5%)** (`4/3/0/1` repairs, `14.9k` tok, `8.6` knobs).
+  - **Universal + trace-specific failures:** External traces hit the same cold-start readiness races and embedded config/template bugs — plus a 4th class unique to decoupled traces (**context-deprived service-name hallucinations** like `root_db`/`postgres`/`postgresql` when read-only file inspections are absent).
+- [x] **2D. Cross-trial & cross-agent synthesized runbook variance (`t1/t2/t3` & cross-arm):**
+  - **Within-agent (`HerAgent` 15 `pass^3` tasks):** mean pairwise line similarity **`0.27`** (`0.09–0.47`), token Jaccard **`0.46`**, `config.env` knob Jaccard **`0.37`**, length spread up to **`3.00×`**, replay latency spread up to **`6.55×`**.
+  - **Cross-agent (`HerAgent ↔ mini-SWE ↔ OpenHands`, 24 pairs):** line similarity **`0.22`**, token Jaccard **`0.38`**, and **`config.env` knob Jaccard collapses `3.4×` to `0.11`** (vs. `0.34` for `heragent-trace ↔ heragent-session`).
 
 ### Phase 3 — Cross-Model Generalization & Safety Audit *(Weeks 3–4)*
 Goal: Eliminate the single-proprietary-model threat to validity, test open-weight feasibility for DPG deployments, and make safety accounting spotless.

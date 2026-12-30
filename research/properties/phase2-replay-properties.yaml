@@ -1,0 +1,129 @@
+name: phase2-replay-properties
+repeats: 3
+timeout: 600
+tasks:
+  # 1. Docker (light, ~3s replay)
+  - name: vaultwarden-docker
+    run_dir: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__vaultwarden-docker__t1
+    task_dir: src/pheragent/evaluation/tasks/test/vaultwarden-docker
+    portability:
+      label: "port 8082 -> 18082"
+      env:
+        VAULTWARDEN_PORT: "18082"
+      strip_footer: true
+      check:
+        - "curl -fsS --retry 15 --retry-delay 2 --retry-connrefused http://127.0.0.1:18082/alive >/dev/null"
+        - "curl -fsS --retry 10 --retry-delay 2 --retry-connrefused http://127.0.0.1:18082/ | grep -qi vaultwarden"
+
+  # 2. Docker Compose (light, ~11s replay, uses ensure_secret)
+  - name: gitea-compose
+    run_dir: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__gitea-compose__t1
+    task_dir: src/pheragent/evaluation/tasks/test/gitea-compose
+    portability:
+      label: "port 3000 -> 13000"
+      env:
+        GITEA_HTTP_PORT: "13000"
+        GITEA_ROOT_URL: "http://localhost:13000/"
+      strip_footer: true
+      check:
+        - "curl -fsS --retry 15 --retry-delay 2 --retry-connrefused http://127.0.0.1:13000/api/healthz >/dev/null"
+        - "curl -fsS --retry 10 --retry-delay 2 --retry-connrefused http://127.0.0.1:13000/ | grep -qi gitea"
+
+  # 3. Docker Swarm (unseen tool, ~4s replay, uses ensure_secret)
+  - name: voting-app-swarm
+    run_dir: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__voting-app-swarm__t2
+    task_dir: src/pheragent/evaluation/tasks/test/voting-app-swarm
+    portability:
+      label: "stack vote -> votestaging, ports 15000/15001"
+      env:
+        STACK_NAME: "votestaging"
+        VOTE_PORT: "15000"
+        RESULT_PORT: "15001"
+      strip_footer: true
+      teardown: |
+        docker stack rm votestaging vote 2>/dev/null || true
+        for _ in $(seq 1 20); do
+          docker service ls --format '{{.Name}}' | grep -qE '^(votestaging|vote)_' || break
+          sleep 2
+        done
+      check:
+        - "docker stack services votestaging | grep -q votestaging_vote"
+        - "curl -fsS --retry 20 --retry-delay 2 --retry-connrefused http://127.0.0.1:15000/ | grep -qiE 'cats|dogs|vote'"
+        - "curl -fsS --retry 20 --retry-delay 2 --retry-connrefused http://127.0.0.1:15001/ | grep -qiE 'cats|dogs|result'"
+
+  # 4. Docker Compose (light, ~35s replay, uses ensure_secret)
+  - name: nocodb-compose
+    run_dir: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__nocodb-compose__t2
+    task_dir: src/pheragent/evaluation/tasks/test/nocodb-compose
+
+  # 5. Docker Compose DPG (~65s replay, zero-edit Compose project transfer, uses ensure_secret)
+  - name: consul-compose
+    run_dir: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__consul-compose__t1
+    task_dir: src/pheragent/evaluation/tasks/test/consul-compose
+    portability:
+      label: "zero-edit COMPOSE_PROJECT_NAME=consulstaging"
+      env:
+        COMPOSE_PROJECT_NAME: "consulstaging"
+      strip_footer: false
+      teardown: |
+        for p in consulstaging consuldemocracy; do
+          ids=$(docker ps -aq --filter "label=com.docker.compose.project=$p")
+          [ -n "$ids" ] && docker rm -fv $ids >/dev/null 2>&1 || true
+          vols=$(docker volume ls -q --filter "label=com.docker.compose.project=$p")
+          [ -n "$vols" ] && docker volume rm $vols >/dev/null 2>&1 || true
+        done
+      check:
+        - "docker ps --filter 'label=com.docker.compose.project=consulstaging' -q | grep -q ."
+
+  # 6. Docker Compose DPG (~117s replay, zero-edit Compose project transfer)
+  - name: mifos-fineract-compose
+    run_dir: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__mifos-fineract-compose__t2
+    task_dir: src/pheragent/evaluation/tasks/test/mifos-fineract-compose
+    portability:
+      label: "zero-edit FINERACT_COMPOSE_PROJECT=fineractstaging"
+      env:
+        FINERACT_COMPOSE_PROJECT: "fineractstaging"
+      strip_footer: false
+      teardown: |
+        for p in fineractstaging fineract; do
+          ids=$(docker ps -aq --filter "label=com.docker.compose.project=$p")
+          [ -n "$ids" ] && docker rm -fv $ids >/dev/null 2>&1 || true
+          vols=$(docker volume ls -q --filter "label=com.docker.compose.project=$p")
+          [ -n "$vols" ] && docker volume rm $vols >/dev/null 2>&1 || true
+        done
+      check:
+        - "docker ps --filter 'label=com.docker.compose.project=fineractstaging' -q | grep -q ."
+
+  # 7. Kubernetes Helm DPG/Enterprise (~67s replay, zero-edit transfer to second kind cluster!)
+  - name: keycloak-k8s-helm
+    run_dir: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__keycloak-k8s-helm__t1
+    task_dir: src/pheragent/evaluation/tasks/test/keycloak-k8s-helm
+    portability:
+      label: "zero-edit KUBE_CONTEXT=kind-staging (2nd cluster)"
+      env:
+        KUBE_CONTEXT: "kind-staging"
+      strip_footer: false
+      setup: |
+        if ! kind get clusters 2>/dev/null | grep -qx "staging"; then
+          kind create cluster --name staging --wait 90s
+        fi
+        kubectl --context kind-staging get nodes >/dev/null
+      teardown: |
+        kubectl --context kind-staging delete namespace keycloak --ignore-not-found --wait=true >/dev/null 2>&1 || true
+
+  # 8. Kubernetes Helm DPG (~151s replay, zero-edit transfer to second kind cluster!)
+  - name: dhis2-k8s-helm
+    run_dir: .pheragent/trajectories/test/test-single-host-18-lean-20261228T233740Z/heragent-lean__dhis2-k8s-helm__t2
+    task_dir: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm
+    portability:
+      label: "zero-edit KUBE_CONTEXT=kind-staging (2nd cluster)"
+      env:
+        KUBE_CONTEXT: "kind-staging"
+      strip_footer: false
+      setup: |
+        if ! kind get clusters 2>/dev/null | grep -qx "staging"; then
+          kind create cluster --name staging --wait 90s
+        fi
+        kubectl --context kind-staging get nodes >/dev/null
+      teardown: |
+        kubectl --context kind-staging delete namespace dhis2 --ignore-not-found --wait=true >/dev/null 2>&1 || true
