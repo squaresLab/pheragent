@@ -23,7 +23,12 @@ from .interaction import (
 from .llm import LLMClient, LLMError, check_credentials
 from .redaction import redact_secrets
 from .runbook import generate_handover, synthesize_runbook
-from .runtime import execute_command, is_state_changing, probe_clean_target
+from .runtime import (
+    execute_command,
+    is_state_changing,
+    probe_clean_target,
+    run_acceptance_checks,
+)
 from .sandbox import Sandbox
 from .serialization import load_yaml, write_json, write_yaml
 from .sources import DeploymentSources
@@ -581,22 +586,33 @@ def run_deployment_agent(
             )
             if decision.action == "finish":
                 deployed = bool(decision.deployed)
-                if deployed and not _successful_shell_events(history, decision.verification_events):
-                    latest_feedback = {
-                        "status": "finish_rejected",
-                        "reason": (
+                reject_reason: str | None = None
+                if deployed:
+                    if not _successful_shell_events(history, decision.verification_events):
+                        reject_reason = (
                             "finish with deployed=true requires successful verification_events"
-                        ),
-                    }
+                        )
+                    elif execute and task.task.check:
+                        check_timeout = max(15, min(180, int(remaining_seconds)))
+                        checks_ok, detail = run_acceptance_checks(
+                            task,
+                            cwd=output / "workspace",
+                            base=task_path.parent,
+                            timeout=check_timeout,
+                        )
+                        if not checks_ok:
+                            reject_reason = f"acceptance check failed: {detail}"
+                if reject_reason is not None:
+                    latest_feedback = {"status": "finish_rejected", "reason": reject_reason}
                     history.append("finish_result", iteration=iteration, result=latest_feedback)
                     turn_recorded = True
                     console.step(
                         iteration,
                         task.budgets.max_cycles,
                         "finish",
-                        "rejected: missing successful verification_events",
+                        f"rejected: {reject_reason}",
                         ok=False,
-                        detail=latest_feedback["reason"],
+                        detail=reject_reason,
                     )
                     continue
                 outcome = {

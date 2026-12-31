@@ -140,28 +140,23 @@ def _run(command: list[str], task: DeploymentTask, *, timeout: int = 30) -> dict
         return {"exit_code": None, "stdout": "", "stderr": redact_secrets(str(exc))}
 
 
-def probe_clean_target(
+def run_acceptance_checks(
     task: DeploymentTask,
     *,
     cwd: Path,
     base: Path | None = None,
-    timeout: int = 15,
+    timeout: int = 120,
+    fast: bool = False,
 ) -> tuple[bool, str]:
-    """Run task.check quickly before deployment to verify checks fail on a clean target.
-
-    Returns (already_passing, detail):
-    - (False, "") when task.check is empty.
-    - (False, detail) when at least one check fails (clean target, as expected).
-    - (True, detail) when all checks already pass before deployment.
-    """
+    """Run task.check under task_environment and return (passed, redacted_detail)."""
     if not task.task.check:
-        return False, ""
+        return True, ""
     env, _, _ = task_environment(task, base=base)
     for index, raw_cmd in enumerate(task.task.check, start=1):
-        fast_cmd = re.sub(r"--retry\s+\d+", "--retry 0 --max-time 3", raw_cmd)
+        cmd = re.sub(r"--retry\s+\d+", "--retry 0 --max-time 3", raw_cmd) if fast else raw_cmd
         try:
             completed = subprocess.run(
-                ["sh", "-c", fast_cmd],
+                ["sh", "-c", cmd],
                 cwd=cwd,
                 env=env,
                 capture_output=True,
@@ -181,7 +176,31 @@ def probe_clean_target(
                 False,
                 f"check #{index} exited {completed.returncode}: {redact_secrets(last_line)}",
             )
-    return True, "all acceptance checks already passed before deployment"
+    return True, ""
+
+
+def probe_clean_target(
+    task: DeploymentTask,
+    *,
+    cwd: Path,
+    base: Path | None = None,
+    timeout: int = 15,
+) -> tuple[bool, str]:
+    """Run task.check quickly before deployment to verify checks fail on a clean target.
+
+    Returns (already_passing, detail):
+    - (False, "") when task.check is empty.
+    - (False, detail) when at least one check fails (clean target, as expected).
+    - (True, detail) when all checks already pass before deployment.
+    """
+    if not task.task.check:
+        return False, ""
+    passed, detail = run_acceptance_checks(
+        task, cwd=cwd, base=base, timeout=timeout, fast=True
+    )
+    if passed:
+        return True, "all acceptance checks already passed before deployment"
+    return False, detail
 
 
 def _stream_command(

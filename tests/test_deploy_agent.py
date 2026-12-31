@@ -952,6 +952,62 @@ def test_deployed_finish_requires_nonempty_verification_events(tmp_path: Path) -
     assert report["components"][0]["deployed"] is True
 
 
+def test_finish_gate_rejects_unrelated_verification_event_when_task_check_fails(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "source"
+    repo.mkdir()
+    (repo / "README.md").write_text("demo\n", encoding="utf-8")
+    task = tmp_path / "task.yaml"
+    task.write_text(
+        f"task:\n"
+        f"  objective: Create ready marker\n"
+        f"  check:\n"
+        f"    - test -f source/ready.txt\n"
+        f"sources:\n"
+        f"  repositories:\n"
+        f"    - {repo}\n"
+        f"environment:\n"
+        f"  type: shell\n"
+        f"budgets:\n"
+        f"  max_cycles: 5\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "run"
+    finish_results: list[dict] = []
+
+    def decide(payload: dict, iteration: int):
+        recent = payload.get("recent_history") or []
+        if recent and recent[-1]["decision"]["action"] == "finish":
+            finish_results.append(recent[-1]["result"])
+        if iteration == 1:
+            return _decision("shell", "list repo", command=["ls"], working_directory="source"), {}
+        if iteration == 2:
+            # Cites unrelated exit-0 `ls` while `test -f source/ready.txt` is still False.
+            ls_seq = recent[-1]["result"]["event_sequence"]
+            return _decision(
+                "finish", "pretend deployed", deployed=True, verification_events=[ls_seq]
+            ), {}
+        if iteration == 3:
+            return _decision(
+                "shell", "create marker", command=["touch", "ready.txt"], working_directory="source"
+            ), {}
+        touch_seq = recent[-1]["result"]["event_sequence"]
+        return _decision(
+            "finish", "really deployed", deployed=True, verification_events=[touch_seq]
+        ), {}
+
+    report = run_deployment_agent(
+        task, output, execute=True, decide=decide, harness_components=_legacy_components()
+    )
+
+    assert len(finish_results) == 1
+    assert finish_results[0]["status"] == "finish_rejected"
+    assert "acceptance check failed" in finish_results[0]["reason"]
+    assert report["status"] == "SUCCESS"
+    assert report["cycles"] == 4
+
+
 def test_repeat_guard_warning_uses_configured_limit(tmp_path: Path) -> None:
     from pheragent.deployment.components import RepeatGuardComponent, TurnContext
     from pheragent.deployment.history import RunHistory
