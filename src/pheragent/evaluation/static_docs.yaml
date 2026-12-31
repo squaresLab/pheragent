@@ -1,12 +1,13 @@
 # Verbatim upstream README / official quickstart commands for the 18 single-host
 # holdout tasks (Phase 4B zero-LLM static-docs baseline).
 #
-# Extraction contract (zero cherry-picking):
+# Extraction contract (steelmanned, zero cherry-picking):
 # - Every command is copied verbatim from the pinned repository's README or
 #   official install script without bug fixes, added readiness waits, or secret
 #   workarounds.
-# - Where a Kubernetes doc leaves a placeholder namespace/context, only the
-#   task's declared context (kind-eval) and allowed_namespace are substituted.
+# - Only explicit target parameters declared in task.yaml (host port, Kubernetes
+#   context, target namespace) and documented template placeholders (e.g.
+#   .env.example copy or hosts.template fqdn/email/timezone) are substituted.
 # - Each entry records its exact source citation so reviewers can audit 100% of
 #   commands directly against the pinned commits.
 
@@ -17,11 +18,11 @@ vaultwarden-docker:
     docker pull vaultwarden/server:latest
     docker run --detach --name vaultwarden \
       --env DOMAIN="https://vw.domain.tld" \
-      --volume /vw-data/:/data/ \
+      --volume "$(pwd)/vw-data/:/data/" \
       --restart unless-stopped \
-      --publish 127.0.0.1:8000:80 \
+      --publish 127.0.0.1:8082:80 \
       vaultwarden/server:latest
-  notes: "Verbatim README CLI command (binds host port 8000 instead of task port 8082)."
+  notes: "Verbatim README CLI command substituting task.yaml host port 8082 and local volume."
 
 gitea-compose:
   source: "gitea/docker/README.md"
@@ -132,8 +133,9 @@ online-boutique-k8s-kustomize:
   source: "microservices-demo/kustomize/README.md#Deploy Online Boutique with Kustomize"
   cwd: "microservices-demo/kustomize"
   script: |
+    kubectl --context kind-eval create namespace boutique --dry-run=client -o yaml | kubectl --context kind-eval apply -f -
     kubectl --context kind-eval apply -k . -n boutique
-  notes: "Verbatim kubectl apply -k command targeting declared context kind-eval and namespace boutique."
+  notes: "Verbatim kubectl apply -k command after ensuring declared namespace boutique exists."
 
 keycloak-k8s-helm:
   source: "helm-charts/charts/keycloakx/README.md#TL;DR;"
@@ -175,6 +177,11 @@ dhis2-ansible:
   cwd: "dhis2-server-tools"
   script: |
     cp deploy/inventory/hosts.template deploy/inventory/hosts
+    sed -i \
+      -e 's/^fqdn=.*/fqdn=localhost/' \
+      -e 's/^email=.*/email=admin@localhost/' \
+      -e 's/^timezone=.*/timezone=UTC/' \
+      deploy/inventory/hosts
     cd deploy
     sudo ./deploy.sh
-  notes: "Verbatim Steps 3 and 5 from README.md without manual vim edits."
+  notes: "Verbatim Steps 3-5 from README.md with Step 4's documented fqdn/email/timezone placeholders filled."
