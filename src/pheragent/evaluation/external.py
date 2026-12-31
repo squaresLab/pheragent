@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,8 @@ class ExternalAdapter:
     binary: str
     install_hint: str
     build_command: Callable[
-        [DeploymentTask, Path, Path, str, str], tuple[list[str], dict[str, str]]
+        [DeploymentTask, Path, Path, str, str, Path | None],
+        tuple[list[str], dict[str, str]],
     ]
     parse_result: Callable[[Path, int | None, bool, str, str], dict[str, Any]]
 
@@ -123,7 +125,7 @@ def run_external_agent(
     prompt = _build_external_prompt(task, workspace, list(acquired.tools.sources))
     (output / "external-prompt.txt").write_text(prompt, encoding="utf-8")
 
-    cmd, extra_env = adapter.build_command(task, workspace, output, model, prompt)
+    cmd, extra_env = adapter.build_command(task, workspace, output, model, prompt, task_path)
     env = _build_subprocess_env(task, task_path.parent, extra_env)
     wall_timeout = max(
         60,
@@ -296,7 +298,12 @@ def _litellm_model_name(model: str) -> str:
 
 
 def _build_mini_swe_agent_cmd(
-    task: DeploymentTask, workspace: Path, output: Path, model: str, prompt: str
+    task: DeploymentTask,
+    workspace: Path,
+    output: Path,
+    model: str,
+    prompt: str,
+    _task_path: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     traj_path = output / "raw-trajectory.json"
     cfg_dir = output / ".config"
@@ -467,7 +474,12 @@ def _parse_mini_swe_agent_result(
 
 
 def _build_openhands_cmd(
-    task: DeploymentTask, workspace: Path, output: Path, model: str, prompt: str
+    task: DeploymentTask,
+    workspace: Path,
+    output: Path,
+    model: str,
+    prompt: str,
+    _task_path: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     cfg_dir = output / ".config"
     conv_dir = output / "openhands-conversations"
@@ -839,7 +851,12 @@ def _guess_state_changing(command: str) -> bool:
 
 
 def _build_codex_cmd(
-    _task: DeploymentTask, _workspace: Path, _output: Path, model: str, prompt: str
+    _task: DeploymentTask,
+    _workspace: Path,
+    _output: Path,
+    model: str,
+    prompt: str,
+    _task_path: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     cmd = [
         "codex",
@@ -965,7 +982,12 @@ def _parse_codex_result(
 
 
 def _build_claude_code_cmd(
-    _task: DeploymentTask, _workspace: Path, _output: Path, model: str, prompt: str
+    _task: DeploymentTask,
+    _workspace: Path,
+    _output: Path,
+    model: str,
+    prompt: str,
+    _task_path: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     cmd = [
         "claude",
@@ -1165,6 +1187,73 @@ def _parse_claude_code_result(
     }
 
 
+_STATIC_DOCS_PATH = Path(__file__).with_name("static_docs.yaml")
+
+
+@lru_cache(maxsize=1)
+def _load_static_docs() -> dict[str, dict[str, str]]:
+    data = load_yaml(_STATIC_DOCS_PATH)
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid static docs catalog: {_STATIC_DOCS_PATH}")
+    return data
+
+
+def _build_static_docs_cmd(
+    _task: DeploymentTask,
+    workspace: Path,
+    output: Path,
+    _model: str,
+    _prompt: str,
+    task_path: Path | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    task_id = task_path.parent.name if task_path is not None else ""
+    entry = _load_static_docs().get(task_id)
+    if not entry or not str(entry.get("script", "")).strip():
+        raise ValueError(f"no static-docs baseline entry for task '{task_id}'")
+    target_dir = workspace / str(entry.get("cwd") or ".")
+    source = str(entry.get("source") or "upstream README")
+    script_body = str(entry["script"]).strip()
+    script_path = output / "static-docs.sh"
+    script_path.write_text(
+        f"#!/bin/sh\nset -eu\n# Source: {source}\ncd {shlex.quote(str(target_dir))}\n"
+        f"{script_body}\n",
+        encoding="utf-8",
+    )
+    script_path.chmod(0o755)
+    return ["sh", str(script_path)], {}
+
+
+def _parse_static_docs_result(
+    output: Path, returncode: int | None, timed_out: bool, stdout_text: str, stderr_text: str
+) -> dict[str, Any]:
+    script_path = output / "static-docs.sh"
+    if timed_out:
+        status, reason = "BUDGET_EXHAUSTED", "static-docs script timed out"
+    elif returncode == 0:
+        status, reason = "SUCCESS", "static-docs script exited 0"
+    else:
+        tail = (stderr_text.strip().splitlines() or [f"exit code {returncode}"])[-1]
+        status, reason = "FAILED", f"static-docs script failed: {tail}"
+    return {
+        "status": status,
+        "reason": reason[:1000],
+        "cycles": 1,
+        "usage": {},
+        "cost_usd": 0.0,
+        "turns": [],
+        "shells": [
+            {
+                "iteration": 1,
+                "command": ["sh", str(script_path)],
+                "exit_code": returncode,
+                "stdout": stdout_text[-4000:],
+                "stderr": stderr_text[-4000:],
+                "state_changing": True,
+            }
+        ],
+    }
+
+
 _ADAPTERS: dict[str, ExternalAdapter] = {
     "mini-swe-agent": ExternalAdapter(
         name="mini-swe-agent",
@@ -1193,5 +1282,12 @@ _ADAPTERS: dict[str, ExternalAdapter] = {
         install_hint="npm install -g @anthropic-ai/claude-code",
         build_command=_build_claude_code_cmd,
         parse_result=_parse_claude_code_result,
+    ),
+    "static-docs": ExternalAdapter(
+        name="static-docs",
+        binary="sh",
+        install_hint="POSIX sh is required",
+        build_command=_build_static_docs_cmd,
+        parse_result=_parse_static_docs_result,
     ),
 }

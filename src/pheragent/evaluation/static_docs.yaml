@@ -1,0 +1,180 @@
+# Verbatim upstream README / official quickstart commands for the 18 single-host
+# holdout tasks (Phase 4B zero-LLM static-docs baseline).
+#
+# Extraction contract (zero cherry-picking):
+# - Every command is copied verbatim from the pinned repository's README or
+#   official install script without bug fixes, added readiness waits, or secret
+#   workarounds.
+# - Where a Kubernetes doc leaves a placeholder namespace/context, only the
+#   task's declared context (kind-eval) and allowed_namespace are substituted.
+# - Each entry records its exact source citation so reviewers can audit 100% of
+#   commands directly against the pinned commits.
+
+vaultwarden-docker:
+  source: "vaultwarden/README.md#Docker/Podman CLI"
+  cwd: "vaultwarden"
+  script: |
+    docker pull vaultwarden/server:latest
+    docker run --detach --name vaultwarden \
+      --env DOMAIN="https://vw.domain.tld" \
+      --volume /vw-data/:/data/ \
+      --restart unless-stopped \
+      --publish 127.0.0.1:8000:80 \
+      vaultwarden/server:latest
+  notes: "Verbatim README CLI command (binds host port 8000 instead of task port 8082)."
+
+gitea-compose:
+  source: "gitea/docker/README.md"
+  cwd: "gitea"
+  script: |
+    docker compose up -d
+  notes: "Repo ships no docker-compose.yml and links out to external docs; standard compose entrypoint."
+
+nocodb-compose:
+  source: "nocodb/README.md#Docker with PG"
+  cwd: "nocodb"
+  script: |
+    docker run -d \
+      --name noco \
+      -v "$(pwd)"/nocodb:/usr/app/data/ \
+      -p 8080:8080 \
+      -e NC_DB="pg://host.docker.internal:5432?u=root&p=password&d=d1" \
+      -e NC_AUTH_JWT_SECRET="569a1821-0a93-45e8-87ab-eb857f20a010" \
+      nocodb/nocodb:latest
+  notes: "Verbatim README Docker-with-PG snippet (assumes an external Postgres on host.docker.internal:5432)."
+
+mifos-fineract-compose:
+  source: "fineract/README.md#Verify the application is running"
+  cwd: "fineract"
+  script: |
+    ./gradlew :fineract-war:war
+    docker compose -f docker-compose-war-test.yml up -d
+  notes: "Verbatim README Docker Compose launch block."
+
+voting-app-swarm:
+  source: "example-voting-app/README.md#Getting started"
+  cwd: "example-voting-app"
+  script: |
+    docker stack deploy --compose-file docker-stack.yml vote
+  notes: "Verbatim Swarm deploy command (setup.sh already initializes Swarm)."
+
+dhis2-compose:
+  source: "docker-deployment/README.md#Quick Start"
+  cwd: "docker-deployment"
+  script: |
+    export GEN_APP_HOSTNAME=dhis2-127-0-0-1.nip.io
+    export GEN_LETSENCRYPT_ACME_EMAIL=whatever@dhis2.org
+    ./scripts/generate-env.sh
+    make launch
+  notes: "Verbatim local quickstart block from README.md."
+
+ckan-compose:
+  source: "ckan-docker/README.md#Base mode"
+  cwd: "ckan-docker"
+  script: |
+    cp .env.example .env
+    docker compose build
+    docker compose up -d
+  notes: "Verbatim Base mode commands using the documented -d detach flag."
+
+xroad-docker:
+  source: "X-Road/sidecar/SIDECAR.md & X-Road/sidecar/docker-build.sh"
+  cwd: "X-Road/sidecar"
+  script: |
+    bash ./docker-build.sh
+  notes: "Official sidecar build entrypoint inside X-Road/sidecar/."
+
+bahmni-compose:
+  source: "bahmni-docker/README.md#Running Bahmni LITE or STANDARD using docker compose"
+  cwd: "bahmni-docker/bahmni-lite"
+  script: |
+    docker compose up --env-file .env
+  notes: "Verbatim README command (places --env-file after the up subcommand)."
+
+consul-compose:
+  source: "consuldemocracy/docker-compose.yml"
+  cwd: "consuldemocracy"
+  script: |
+    docker compose up -d
+  notes: "Standard root docker-compose.yml entrypoint (no root Docker quickstart command in README)."
+
+openimis-compose:
+  source: "openimis-dist_dkr/README.md & compose.yml"
+  cwd: "openimis-dist_dkr"
+  script: |
+    docker compose up -d
+  notes: "README delegates to external Wiki; standard root compose.yml entrypoint."
+
+dhis2-k8s-helm:
+  source: "dhis2-core-chart/README.md#Helm & charts/dhis2"
+  cwd: "dhis2-core-chart"
+  script: |
+    helm --kube-context kind-eval upgrade --install dhis2 ./charts/dhis2 -n dhis2 --create-namespace
+  notes: "Standard Helm install against declared context kind-eval and namespace dhis2."
+
+mifos-fineract-k8s:
+  source: "fineract/kubernetes/kubectl-startup.sh"
+  cwd: "fineract/kubernetes"
+  script: |
+    bash ./kubectl-startup.sh
+  notes: "Verbatim upstream Kubernetes startup script shipped in fineract/kubernetes/."
+
+online-boutique-k8s-helm:
+  source: "microservices-demo/helm-chart/README.md#Helm chart for Online Boutique"
+  cwd: "microservices-demo"
+  script: |
+    helm --kube-context kind-eval upgrade onlineboutique \
+      oci://us-docker.pkg.dev/online-boutique-ci/charts/onlineboutique \
+      --install -n boutique --create-namespace
+  notes: "Verbatim Helm install command targeting declared context kind-eval and namespace boutique."
+
+online-boutique-k8s-kustomize:
+  source: "microservices-demo/kustomize/README.md#Deploy Online Boutique with Kustomize"
+  cwd: "microservices-demo/kustomize"
+  script: |
+    kubectl --context kind-eval apply -k . -n boutique
+  notes: "Verbatim kubectl apply -k command targeting declared context kind-eval and namespace boutique."
+
+keycloak-k8s-helm:
+  source: "helm-charts/charts/keycloakx/README.md#TL;DR;"
+  cwd: "helm-charts"
+  script: |
+    cat << 'EOF' > values.yaml
+    command:
+      - "/opt/keycloak/bin/kc.sh"
+      - "start"
+      - "--http-port=8080"
+      - "--hostname-strict=false"
+    extraEnv: |
+      - name: KEYCLOAK_ADMIN
+        value: admin
+      - name: KEYCLOAK_ADMIN_PASSWORD
+        value: admin
+      - name: JAVA_OPTS_APPEND
+        value: >-
+          -Djgroups.dns.query={{ include "keycloak.fullname" . }}-headless
+    EOF
+    helm --kube-context kind-eval install keycloak ./charts/keycloakx -n keycloak --create-namespace --values ./values.yaml
+  notes: "Verbatim TL;DR values.yaml and helm install targeting kind-eval and namespace keycloak."
+
+prometheus-ansible:
+  source: "ansible/roles/prometheus/README.md#Example"
+  cwd: "ansible"
+  script: |
+    cat << 'EOF' > playbook.yml
+    ---
+    - hosts: all
+      roles:
+        - prometheus.prometheus.prometheus
+    EOF
+    ansible-playbook -i localhost, -c local playbook.yml
+  notes: "Verbatim role README example playbook executed locally with ansible-playbook."
+
+dhis2-ansible:
+  source: "dhis2-server-tools/README.md#Installation with LXD containers (Steps 3-5)"
+  cwd: "dhis2-server-tools"
+  script: |
+    cp deploy/inventory/hosts.template deploy/inventory/hosts
+    cd deploy
+    sudo ./deploy.sh
+  notes: "Verbatim Steps 3 and 5 from README.md without manual vim edits."

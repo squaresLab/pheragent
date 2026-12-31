@@ -557,3 +557,64 @@ def test_claude_code_openrouter_env_and_stream_json_parsing(
     assert parsed["shells"][0]["command"] == ["touch", "ready.txt"]
     assert parsed["shells"][0]["exit_code"] == 0
     assert parsed["shells"][0]["state_changing"] is True
+
+
+def test_static_docs_adapter_runs_zero_llm_and_covers_holdout_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    assert external.parse_external_variant(["external:static-docs"]) == "static-docs"
+
+    # Every task in research/test-static-docs-18.yaml must have a cited entry in static_docs.yaml.
+    suite = yaml.safe_load(Path("research/test-static-docs-18.yaml").read_text(encoding="utf-8"))
+    catalog = external._load_static_docs()
+    for item in suite["tasks"]:
+        task_id = Path(item["task"]).parent.name
+        assert task_id in catalog, f"missing static_docs.yaml entry for {task_id}"
+        assert catalog[task_id].get("source"), f"missing source citation for {task_id}"
+        assert catalog[task_id].get("script", "").strip(), f"empty script for {task_id}"
+
+    # End-to-end execution with 0 LLM tokens and loud error on unknown task IDs.
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    task_dir = tmp_path / "sample-static-task"
+    task_dir.mkdir()
+    task_file = task_dir / "task.yaml"
+    task_file.write_text(
+        f"task:\n"
+        f"  objective: Deploy sample\n"
+        f"  check: ['test -f demo-repo/ok.txt']\n"
+        f"sources:\n"
+        f"  repositories:\n"
+        f"    - {repo}\n"
+        f"environment:\n"
+        f"  type: shell\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        external,
+        "_load_static_docs",
+        lambda: {
+            "sample-static-task": {
+                "source": "README.md#Quickstart",
+                "cwd": "demo-repo",
+                "script": "echo ready > ok.txt",
+            }
+        },
+    )
+    out = tmp_path / "run-ok"
+    report = external.run_external_agent("static-docs", task_file, out, model="static-docs")
+    assert report["status"] == "SUCCESS"
+    assert report["usage"]["total_tokens"] == 0
+    assert report["cost_usd"] == 0.0
+    assert (out / "static-docs.sh").is_file()
+    assert (out / "workspace/demo-repo/ok.txt").read_text(encoding="utf-8").strip() == "ready"
+
+    unknown_dir = tmp_path / "unknown-task"
+    unknown_dir.mkdir()
+    unknown_file = unknown_dir / "task.yaml"
+    unknown_file.write_text(task_file.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(ValueError, match="no static-docs baseline entry"):
+        external.run_external_agent("static-docs", unknown_file, tmp_path / "run-bad", model="x")
+

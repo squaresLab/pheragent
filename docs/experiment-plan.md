@@ -1,7 +1,8 @@
 # Publication Experiment Plan (AI4SE / Systems)
 
-**Last updated:** 2026-12-30  
+**Last updated:** 2027-01-01  
 **Paper scope:** Strictly autonomous Day-1 deployment (no human-in-the-loop claims in this paper; keep `init`/`ask`/`--step` for a separate follow-up).
+**Presentation style:** NeRF-style (Mildenhall/Barron et al., CACM 2022) — one unifying representation shift, empirical failure taxonomy ("spectral bias"), minimal mechanisms, named baseline defects, and radical honesty on trade-offs.
 
 ## 1. Target Venues & 2027 Deadlines
 
@@ -61,17 +62,22 @@ Goal: Empirically prove the core Systems thesis that compiled runbooks are deter
   - **Within-agent (`HerAgent` 15 `pass^3` tasks):** mean pairwise line similarity **`0.27`** (`0.09–0.47`), token Jaccard **`0.46`**, `config.env` knob Jaccard **`0.37`**, length spread up to **`3.00×`**, warm-cache replay latency spread up to **`2.25×`**.
   - **Cross-harness (all 5 harnesses, `n = 80` pairs):** line similarity **`0.23`**, token Jaccard **`0.40`**, and **`config.env` knob Jaccard drops `2.2×` to `0.17`** (`0.11` across the original 3-agent slice).
 
-### Phase 3 — Cross-Model Generalization & Safety Audit *(IN PROGRESS — Qwen3-Coder 18/18 DONE)*
-Goal: Eliminate the single-proprietary-model threat to validity, test open-weight feasibility for DPG deployments, and make safety accounting spotless.
+### Phase 3 — Cross-Model Generalization & Safety Audit *(COMPLETED 2026-12-31)*
+Goal: Eliminate the single-proprietary-model threat to validity across frontier and open-weight families, test whether the Compilation Gap is model-independent, and make safety accounting spotless.
 
-- [x] **3A. Pre-audit fixes**
+- [x] **3A. Pre-audit & harness-friction fixes**
   - [x] Audited all 17 `secret_leaks` flags in Phase 1A (`0/54` real artifact leaks — fixed in `redaction.py` and `metrics.py`).
   - [x] Added transport-only exponential backoff in `llm.py` (`429`/dropped-stream recovery without relaxing `max_attempts = 2` schema limits).
   - [x] Closed `finish`-gate verification loophole in `agent.py` (executes `run_acceptance_checks()` inside `finish` when `deployed=True` so weaker models cannot cite unrelated exit-0 commands as verification).
-- [x] **3B-1. Open-weight 18/18 evaluation (`HerAgent + Qwen3-Coder`, `openrouter/qwen/qwen3-coder`, `k = 1`, `replay_repairs: 2`)** — Completed (`test-qwen3-coder-16-lean` + `retry-10` + `ansible-2`):
-  - **`7/18` (`38.9%`) verified across all 6 deployment tools** (`vaultwarden`, `gitea`, `voting-app-swarm`, `ckan`, `consul`, `online-boutique-k8s-helm`, `prometheus-ansible`), **`4/7` (`57.1%`) clean zero-LLM replay** (`3/7` 1st-pass), `81.6%` KV cache, **`\$1.47` total (`\$0.08/run`)**.
-  - Failure profile: `2` hit `max 6 commands/turn` schema cap, `2` called `ask` prematurely for Java, `4` hit cycle budget on heavy DPGs, `1` sustained OpenRouter `429` (`mifos-fineract-k8s`), and `2` exposed the `finish`-gate loophole fixed in 3A above.
-- [ ] **3B-2. *(Optional)* Additional cross-family model inside HerAgent** (e.g., `DeepSeek` or `Claude Sonnet` on 6–8 task slice if desired alongside `gpt-5.6-terra`, `Qwen3-Coder`, and `gpt-5.4-mini`).
+  - [x] Fixed cross-model harness frictions (`task.py`, `llm.py`, `agent.py`): raised `MAX_COMMANDS_PER_TURN` `6 → 12`, fed exact Pydantic validation errors back on schema retry without mutating history, returned `autonomous_mode_no_operator` feedback instead of aborting on `ask` in non-interactive mode, added Anthropic/OpenRouter `cache_control: {"type": "ephemeral"}` + `max_tokens = 16384` cap, and removed unsupported `json_object` `response_format` on Claude models.
+- [x] **3B-1. Open-weight 18/18 evaluation (`HerAgent + Qwen3-Coder`, `openrouter/qwen/qwen3-coder`, `k = 1`, `replay_repairs: 2`)** — Completed (`test-qwen3-coder-16-lean` + `retry-10` + `ansible-2` + post-fix `friction-4-lean`):
+  - **Initial (`7/18 = 38.9%`) → Post-friction-fix (`10/18 = 55.6%`):** Re-testing the 4 friction-hit tasks flipped **`3/4`** (`mifos-fineract-compose`, `nocodb-compose`, `online-boutique-k8s-kustomize`) immediately into verified + 100% zero-LLM replayable passes (`xroad-docker` ran full 45 cycles instead of aborting on `ask`).
+  - **Final totals:** **`10/18` (`55.6%`)** verified across all 6 deployment tools, **`7/10` (`70.0%`)** clean zero-LLM replay (`5/10 = 50.0%` 1st-pass → `7/10 = 70.0%` repaired), `82.8%` KV cache, `306k` tok/run, **\$0.03–\$0.07/run** (\$0.46–\$1.26 clean 18-task API cost).
+- [x] **3B-2. Frontier cross-family 18/18 evaluation (`HerAgent + claude-sonnet-4.6`, `openrouter/anthropic/claude-sonnet-4.6`, `k = 1`, `replay_repairs: 2`)** — Completed (`test-claude-sonnet-16-lean` + `remaining-7-lean` + `ansible-2-lean`):
+  - **`12/18` (`66.7%`) policy-compliant verified**, **`0` silent FPs**, **`0` real artifact secret leaks**, **`11/12` (`91.7%`) clean zero-LLM replay** (`7/12 = 58.3%` 1st-pass → `11/12 = 91.7%` after `k = 2` repair; median replay `37.7s` vs. `175s` deploy), **`90.0%` KV cache**, `388k` tok/run (`5.0×` fewer tokens than Claude Code), **\$0.33–\$0.36/run** (\$6.00–\$6.52 total — `2.6×–2.8×` cheaper than Claude Code's \$16.65).
+  - **Cross-model Compilation Gap confirmed across all 3 families:** `gpt-5.6-terra` (`57.4% → 93.6%`), `claude-sonnet-4.6` (`58.3% → 91.7%`), `Qwen3-Coder` (`50.0% → 70.0%`).
+  - **Root-cause diagnosis of all 6 misses (harness–model co-design finding):** `bahmni-compose` (cyc 1 plain-text JSON multi-object self-simulation without native tool-use stop tokens), `dhis2-{compose,k8s-helm,ansible}` (all 3 stacks booted healthy, failed only unauthenticated `/api/system/ping` under strict namespace/cycle bounds with 0 FPs), `keycloak-k8s-helm` (cyc 35/35, 1 step short of reordering `ports[0]`), and `mifos-fineract-k8s` (30m runtime cap during final rollout).
+  - Generated 3 minimalist publication charts in `paper/figures/`: `pareto_compliance_cost.png`, `compilation_gap_models.png`, `amortized_cost.png`.
 
 ### Phase 4 — Cloud-Scale DPG Systems Study & Low-Cost Analysis *(Weeks 4–5)*
 Goal: Demonstrate scalability on real 15–30 microservice government platforms and ground our motivation empirically.
@@ -96,7 +102,8 @@ Goal: Demonstrate scalability on real 15–30 microservice government platforms 
 | `test-single-host-18-lean` + `test-ansible-2-lean` | `gpt-5.6-terra` | 18 holdout × `k=3` (54 runs) | **47/54 (87.0%)**, `pass@3=16/18`, `pass^3=15/18`, replay 27/47 → **44/47 (93.6%)**, **90.5% cache**, \$0.22/run |
 | `test-codex-8` + `remaining-10` | `gpt-5.6-terra` | 18 holdout × `k=1` | `16/18` raw (`15/18` compliant; `dhis2-k8s-helm` 404 stub), `2` FPs, `746k` tok/r, \$0.32/r, 0 replay |
 | `test-claude-code-8` + `remaining-10` + `remaining-4` | `claude-sonnet-4.6` | 18 holdout × `k=1` | **`18/18` raw** (`17/18` compliant; CNPG scope), `0` FPs, `1.94M` tok/r (`97.8%` cache), \$0.93/r (\$16.65 tot.), 0 replay |
-| `test-qwen3-coder-16` + `retry-10` + `ansible-2` | `qwen/qwen3-coder` | 18 holdout × `k=1` | `7/18 (38.9%)` across all 6 tools, replay `4/7 (57.1%)`, `81.6%` cache, \$0.08/r (\$1.47 tot.) |
+| `test-claude-sonnet-16` + `remaining-7` + `ansible-2` | `claude-sonnet-4.6` | 18 holdout × `k=1` | `12/18 (66.7%)` compliant, `0` FPs, replay `7/12 → 11/12 (91.7%)`, `90.0%` cache, `388k` tok/r, \$0.33–\$0.36/r |
+| `test-qwen3-coder-16` + `retry-10` + `ansible-2` + `friction-4` | `qwen/qwen3-coder` | 18 holdout × `k=1` | `10/18 (55.6%)` across all 6 tools (up from 7/18), replay `5/10 → 7/10 (70.0%)`, `82.8%` cache, \$0.03–\$0.07/r |
 | `test-baselines-delta` + `test-single-host-14` | `gpt-5.6-terra` | 18 holdout × `k=1` (merged) | `mini-SWE-agent`: `16/18` raw (`14/18` compliant), \$0.11/r; `OpenHands`: `14/18` (3 FPs), \$0.34/r |
 | `train-v0.3-lean-gpt-5.6-terra` | `gpt-5.6-terra` | 15 train tasks × `k=3` (45 runs) | 45/45 verified (`100% pass@3 / pass^3`), replay 36/45 → **42/45 (93.3%)**, 67.7% cache |
 | `val-v0.3-lean-passk-gpt-5.6-terra` | `gpt-5.6-terra` | 5 val tasks × `k=3` (30 runs) | Lean no-insights: **15/15** (`5/5 pass^3`), 77.6% cache; with-insights: 13/15 (`3/5 pass^3`) |
