@@ -182,6 +182,9 @@ class LLMClient:
             request["api_base"] = api_base
         if output_limit is not None:
             request["max_tokens"] = output_limit
+        elif is_claude:
+            # Cap default output reservation so OpenRouter doesn't reserve 64k-128k tokens/call.
+            request["max_tokens"] = 16384
         if self.reasoning_effort:
             request["reasoning_effort"] = self.reasoning_effort
 

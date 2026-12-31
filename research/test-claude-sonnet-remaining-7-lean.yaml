@@ -1,0 +1,26 @@
+name: test-claude-sonnet-remaining-7-lean
+model: openrouter/anthropic/claude-sonnet-4.6
+trials: 1
+replay: true
+replay_repairs: 2
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  # 7 sandboxed holdout tasks that hit OpenRouter HTTP 402 credit reservation in test-claude-sonnet-16-lean
+  - name: bahmni-compose
+    task: src/pheragent/evaluation/tasks/test/bahmni-compose/task.yaml
+  - name: openimis-compose
+    task: src/pheragent/evaluation/tasks/test/openimis-compose/task.yaml
+  - name: dhis2-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm/task.yaml
+  - name: mifos-fineract-k8s
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-k8s/task.yaml
+  - name: online-boutique-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-helm/task.yaml
+  - name: online-boutique-k8s-kustomize
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-kustomize/task.yaml
+  - name: keycloak-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/keycloak-k8s-helm/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]

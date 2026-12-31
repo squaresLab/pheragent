@@ -1696,6 +1696,7 @@ def test_llm_client_schema_retry_feedback_fenced_json_and_claude_cache_control(
     assert _extract_usage({"cache_read_input_tokens": 42})["cached_tokens"] == 42
     assert len(history_msgs) == 3  # caller history never mutated
     assert "response_format" not in seen[0]
+    assert seen[0]["max_tokens"] == 16384
     assert seen[0]["messages"][0]["cache_control"] == {"type": "ephemeral"}
     assert seen[0]["messages"][-1]["cache_control"] == {"type": "ephemeral"}
     assert "cache_control" not in seen[0]["messages"][1]
