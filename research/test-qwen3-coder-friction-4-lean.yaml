@@ -1,0 +1,20 @@
+name: test-qwen3-coder-friction-4-lean
+model: openrouter/qwen/qwen3-coder
+trials: 1
+replay: true
+replay_repairs: 2
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  # 4 Qwen3-Coder tasks that previously hit harness friction (command-cap crash or autonomous ask abort)
+  - name: nocodb-compose
+    task: src/pheragent/evaluation/tasks/test/nocodb-compose/task.yaml
+  - name: online-boutique-k8s-kustomize
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-kustomize/task.yaml
+  - name: mifos-fineract-compose
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-compose/task.yaml
+  - name: xroad-docker
+    task: src/pheragent/evaluation/tasks/test/xroad-docker/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]

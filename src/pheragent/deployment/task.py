@@ -53,7 +53,7 @@ class TaskGoal(StrictModel):
     @field_validator("check", mode="after")
     @classmethod
     def normalize_check(cls, value: list[str]) -> list[str]:
-        """Normalize legacy single-argv check lists (e.g. README form) into shell command strings."""
+        """Normalize legacy single-argv check lists (e.g. README form) into shell commands."""
         cleaned = [item.strip() for item in value if item and item.strip()]
         if len(cleaned) > 1 and all(not any(ch.isspace() for ch in item) for item in cleaned):
             return [shlex.join(cleaned)]
@@ -117,7 +117,7 @@ class DeploymentTask(StrictModel):
         return self
 
 
-MAX_COMMANDS_PER_TURN = 6
+MAX_COMMANDS_PER_TURN = 12
 _MAX_WORKING_DIR_LENGTH = 200
 _FORBIDDEN_WORKING_DIR_CHARS = set("{}[]\"'\n\r\t")
 

@@ -1,0 +1,44 @@
+name: test-claude-sonnet-16-lean
+model: openrouter/anthropic/claude-sonnet-4.6
+trials: 1
+replay: true
+replay_repairs: 2
+sandbox: true
+reflexion: false
+timeout: 2400
+tasks:
+  # 16 sandboxed single-host holdout tasks (pair with test-claude-sonnet-ansible-2-lean.yaml for 18/18)
+  - name: vaultwarden-docker
+    task: src/pheragent/evaluation/tasks/test/vaultwarden-docker/task.yaml
+  - name: gitea-compose
+    task: src/pheragent/evaluation/tasks/test/gitea-compose/task.yaml
+  - name: nocodb-compose
+    task: src/pheragent/evaluation/tasks/test/nocodb-compose/task.yaml
+  - name: mifos-fineract-compose
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-compose/task.yaml
+  - name: voting-app-swarm
+    task: src/pheragent/evaluation/tasks/test/voting-app-swarm/task.yaml
+  - name: dhis2-compose
+    task: src/pheragent/evaluation/tasks/test/dhis2-compose/task.yaml
+  - name: ckan-compose
+    task: src/pheragent/evaluation/tasks/test/ckan-compose/task.yaml
+  - name: xroad-docker
+    task: src/pheragent/evaluation/tasks/test/xroad-docker/task.yaml
+  - name: bahmni-compose
+    task: src/pheragent/evaluation/tasks/test/bahmni-compose/task.yaml
+  - name: consul-compose
+    task: src/pheragent/evaluation/tasks/test/consul-compose/task.yaml
+  - name: openimis-compose
+    task: src/pheragent/evaluation/tasks/test/openimis-compose/task.yaml
+  - name: dhis2-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/dhis2-k8s-helm/task.yaml
+  - name: mifos-fineract-k8s
+    task: src/pheragent/evaluation/tasks/test/mifos-fineract-k8s/task.yaml
+  - name: online-boutique-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-helm/task.yaml
+  - name: online-boutique-k8s-kustomize
+    task: src/pheragent/evaluation/tasks/test/online-boutique-k8s-kustomize/task.yaml
+  - name: keycloak-k8s-helm
+    task: src/pheragent/evaluation/tasks/test/keycloak-k8s-helm/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]

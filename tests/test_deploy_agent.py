@@ -1203,9 +1203,15 @@ def test_decision_commands_and_working_directory_validation() -> None:
                 "commands": [["pwd"]],
             }
         )
+    from pheragent.deployment.task import MAX_COMMANDS_PER_TURN
+
     with pytest.raises(ValidationError):
         Decision.model_validate(
-            {"action": "shell", "reason": "too many", "commands": [["ls"]] * 7}
+            {
+                "action": "shell",
+                "reason": "too many",
+                "commands": [["ls"]] * (MAX_COMMANDS_PER_TURN + 1),
+            }
         )
     with pytest.raises(ValidationError):
         Decision.model_validate(
@@ -1644,5 +1650,102 @@ def test_task_goal_normalizes_readme_argv_and_shell_checks_once(tmp_path: Path) 
     multi_outcome = verify_checks(multi_task, tmp_path)
     assert multi_outcome.passed is True
     assert multi_outcome.commands_run == 2
+
+
+def test_llm_client_schema_retry_feedback_fenced_json_and_claude_cache_control(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import ValidationError
+
+    from pheragent.deployment import llm as llm_module
+    from pheragent.deployment.llm import LLMClient, _extract_usage, _strip_json_fences
+    from pheragent.deployment.task import MAX_COMMANDS_PER_TURN, Decision
+
+    # Bare JSON with nested markdown fences stays intact; prose-wrapped JSON is extracted.
+    nested = '{"markdown":"```sh\\necho hi\\n```"}'
+    assert _strip_json_fences(nested) == nested
+    assert _strip_json_fences('Sure:\n```json\n{"a": 1}\n```') == '{"a": 1}'
+
+    class _Resp:
+        def __init__(self, text: str) -> None:
+            self.choices = [type("C", (), {"message": type("M", (), {"content": text})()})()]
+            self.usage = {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 80}
+
+    seen: list[dict] = []
+
+    class _FakeClaude:
+        @staticmethod
+        def completion(**kwargs):
+            seen.append(kwargs)
+            if len(seen) == 1:
+                return _Resp('{"action":"shell","reason":"bad","commands":[["ls"]],"input":"x"}')
+            return _Resp(
+                'Here is the JSON:\n{"action":"shell","reason":"fixed","commands":[["ls"]]}'
+            )
+
+    monkeypatch.setattr(llm_module, "_litellm", lambda: _FakeClaude)
+    client = LLMClient(model="openrouter/anthropic/claude-sonnet-4.6", retry_delay=0)
+    history_msgs = [
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "{}"},
+        {"role": "user", "content": "next"},
+    ]
+    decision, usage = client.complete(Decision, instructions="sys", messages=history_msgs)
+    assert decision.command == ["ls"]
+    assert usage["cached_tokens"] == 160  # 2 attempts x 80 cache_read_input_tokens
+    assert _extract_usage({"cache_read_input_tokens": 42})["cached_tokens"] == 42
+    assert len(history_msgs) == 3  # caller history never mutated
+    assert "response_format" not in seen[0]
+    assert seen[0]["messages"][0]["cache_control"] == {"type": "ephemeral"}
+    assert seen[0]["messages"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in seen[0]["messages"][1]
+    assert "Extra inputs are not permitted" in seen[1]["messages"][-1]["content"]
+
+    # MAX_COMMANDS_PER_TURN permits up to 12 commands and rejects 13.
+    ok_cmds = [["echo", str(i)] for i in range(MAX_COMMANDS_PER_TURN)]
+    assert len(Decision(action="shell", reason="batch", commands=ok_cmds).commands) == 12
+    with pytest.raises(ValidationError, match="at most 12 commands"):
+        Decision(action="shell", reason="too many", commands=[*ok_cmds, ["echo", "13"]])
+
+
+def test_autonomous_ask_returns_feedback_instead_of_aborting(tmp_path: Path) -> None:
+    from pheragent.deployment.task import InputRequest
+
+    source = tmp_path / "source"
+    source.mkdir()
+    task = tmp_path / "task.yaml"
+    output = tmp_path / "run"
+    _task(task, source, max_cycles=5)
+
+    def decide(payload, iteration):
+        if iteration == 1:
+            return _decision(
+                "ask",
+                "Need JAVA_HOME",
+                required_inputs=[InputRequest(name="JAVA_HOME", prompt="Path to Java")],
+            ), {}
+        if iteration == 2:
+            last_status = payload["recent_history"][-1]["result"]["status"]
+            assert last_status == "autonomous_mode_no_operator"
+            return _decision(
+                "shell",
+                "install locally instead",
+                command=["touch", "ok"],
+                working_directory="source",
+            ), {}
+        seq = payload["recent_history"][-1]["result"]["event_sequence"]
+        return _decision("finish", "done", deployed=True, verification_events=[seq]), {}
+
+    report = run_deployment_agent(
+        task,
+        output,
+        execute=True,
+        interactive=False,
+        decide=decide,
+        harness_components=_legacy_components(),
+    )
+    assert report["status"] == "SUCCESS"
+    assert not (output / "human-request.yaml").exists()
+
 
 

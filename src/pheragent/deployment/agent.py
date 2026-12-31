@@ -32,15 +32,16 @@ from .runtime import (
 from .sandbox import Sandbox
 from .serialization import load_yaml, write_json, write_yaml
 from .sources import DeploymentSources
-from .task import Decision, DeploymentTask
+from .task import MAX_COMMANDS_PER_TURN, Decision, DeploymentTask
 
-_BASE_INSTRUCTIONS = """You are a senior DevOps engineer deploying a system to the declared target.
+_BASE_INSTRUCTIONS = f"""You are a senior DevOps engineer deploying a system to the declared target.
 
 Follow the task objective and constraints. Output ONE JSON object per turn:
-- shell: run 1 to 6 argv commands in commands (e.g., [["ls"], ["cat", "README.md"]]). All commands
-  run in order and every output is returned. Commands are argv, not shell pipelines; prefer concise
-  flags (rg -n, --format, --tail 40) over dumping huge files or raw JSON. Set working_directory to
-  a short relative workspace path (e.g., "repo-name") or null for workspace root.
+- shell: run 1 to {MAX_COMMANDS_PER_TURN} argv commands in commands (e.g., [["ls"], ["pwd"]]).
+  All commands run in order and every output is returned. Commands execute directly as argv (no
+  implicit shell parsing of |, >, or <<); prefer concise flags (rg -n, --format, --tail 40) over
+  dumping huge files or raw JSON. Set working_directory to a short relative workspace path
+  (e.g., "repo-name") or null for workspace root.
 - ask: request external user-owned values that cannot be generated locally (mark secrets sensitive;
   generate local secrets yourself instead of asking).
 - finish: set deployed=true with verification_events citing passing verification shell event
@@ -60,8 +61,8 @@ _INTERACTIVE_GUIDANCE = (
 )
 
 _AUTONOMOUS_GUIDANCE = (
-    "\n\nAutonomous mode: Use pre-supplied task inputs and safe local defaults/generated secrets. "
-    "Avoid calling ask unless completely blocked by a missing external credential with no default."
+    "\n\nAutonomous mode: No operator is available. Do not call ask; install missing local tools "
+    "yourself and use pre-supplied task inputs, safe local defaults, or generated secrets."
 )
 
 
@@ -673,6 +674,21 @@ def run_deployment_agent(
                     warn=bool(missing),
                 )
                 if missing:
+                    if not effective_interactive and input_provider is None:
+                        latest_feedback = {
+                            "status": "autonomous_mode_no_operator",
+                            "reason": (
+                                "No operator is available in autonomous mode. Install missing "
+                                "local tools yourself and use safe local defaults or generated "
+                                "secrets; only finish with deployed=false if genuinely blocked "
+                                "by a missing external credential."
+                            ),
+                            "missing_inputs": [item.name for item in missing],
+                            **({"provided": provided} if provided else {}),
+                        }
+                        history.append("input_result", iteration=iteration, result=latest_feedback)
+                        turn_recorded = True
+                        continue
                     request = {
                         "status": "WAITING_FOR_INPUT",
                         "reason": decision.reason,

@@ -1,0 +1,16 @@
+name: test-claude-sonnet-ansible-2-lean
+model: openrouter/anthropic/claude-sonnet-4.6
+trials: 1
+replay: true
+replay_repairs: 2
+sandbox: false
+reflexion: false
+timeout: 2400
+tasks:
+  # 2 host-level Ansible holdout tasks (run without bwrap on disposable VM; completes 18/18 with test-claude-sonnet-16-lean.yaml)
+  - name: prometheus-ansible
+    task: src/pheragent/evaluation/tasks/test/prometheus-ansible/task.yaml
+  - name: dhis2-ansible
+    task: src/pheragent/evaluation/tasks/test/dhis2-ansible/task.yaml
+variants:
+  heragent-lean: [repeat_guard:3, budget]

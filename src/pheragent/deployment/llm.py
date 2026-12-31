@@ -162,7 +162,7 @@ class LLMClient:
             if system_prompt is not None
             else format_system_prompt(instructions, response_model)
         )
-        request_messages = (
+        request_messages: list[dict[str, Any]] = (
             [{"role": "system", "content": resolved_system}, *messages]
             if messages is not None
             else [
@@ -170,13 +170,14 @@ class LLMClient:
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ]
         )
+        is_claude = _is_claude_model(resolved_model)
         request: dict[str, Any] = {
             "model": resolved_model,
-            "messages": request_messages,
-            "response_format": {"type": "json_object"},
             "timeout": self.timeout,
             "drop_params": True,
         }
+        if not is_claude:
+            request["response_format"] = {"type": "json_object"}
         if api_base:
             request["api_base"] = api_base
         if output_limit is not None:
@@ -199,12 +200,21 @@ class LLMClient:
             try:
                 model_attempts = 0
                 transport_retries = 0
+                attempt_messages = request_messages
                 while True:
                     attempts += 1
                     content = ""
                     attempt_usage: dict[str, int] = {}
+                    call_request = {
+                        **request,
+                        "messages": (
+                            _with_claude_cache_control(attempt_messages)
+                            if is_claude
+                            else attempt_messages
+                        ),
+                    }
                     try:
-                        response = _litellm().completion(**request)
+                        response = _litellm().completion(**call_request)
                         content = _message_content(response)
                         attempt_usage = _extract_usage(getattr(response, "usage", None))
                         for key, amount in attempt_usage.items():
@@ -241,8 +251,20 @@ class LLMClient:
                             model_attempts >= max_attempts
                         ):
                             raise
-                        if is_safety and self.retry_delay > 0:
-                            time.sleep(self.retry_delay)
+                        if is_safety:
+                            if self.retry_delay > 0:
+                                time.sleep(self.retry_delay)
+                        else:
+                            # Feed validation error back without mutating caller history.
+                            feedback = (
+                                f"Invalid JSON for {name}: {exc}\n"
+                                "Return only one valid JSON object matching the schema."
+                            )
+                            attempt_messages = [
+                                *request_messages,
+                                *([{"role": "assistant", "content": content}] if content else []),
+                                {"role": "user", "content": feedback},
+                            ]
                     else:
                         if on_attempt:
                             on_attempt(
@@ -283,12 +305,32 @@ def _message_content(response: Any) -> str:
     return content
 
 
+def _is_claude_model(model: str) -> bool:
+    return "claude" in model.lower()
+
+
+def _with_claude_cache_control(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Mark system prompt and latest message ephemeral for Anthropic/OpenRouter KV caching."""
+    if not messages:
+        return messages
+    breakpoints = {0, len(messages) - 1}
+    return [
+        {**msg, "cache_control": {"type": "ephemeral"}} if idx in breakpoints else msg
+        for idx, msg in enumerate(messages)
+    ]
+
+
 def _strip_json_fences(text: str) -> str:
     stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        return stripped
     if stripped.startswith("```"):
         stripped = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", stripped)
-        stripped = re.sub(r"\s*```$", "", stripped)
-    return stripped.strip()
+        return re.sub(r"\s*```$", "", stripped).strip()
+    start, end = stripped.find("{"), stripped.rfind("}")
+    if start != -1 and end > start:
+        return stripped[start : end + 1].strip()
+    return stripped
 
 
 def _nested_int(obj: Any, *keys: str) -> int | None:
@@ -315,6 +357,8 @@ def _extract_usage(raw: Any) -> dict[str, int]:
         cached = _nested_int(raw, "input_tokens_details", "cached_tokens")
     if cached is None:
         cached = _nested_int(raw, "cached_tokens")
+    if cached is None:
+        cached = _nested_int(raw, "cache_read_input_tokens")
     reasoning = _nested_int(raw, "completion_tokens_details", "reasoning_tokens")
     if reasoning is None:
         reasoning = _nested_int(raw, "output_tokens_details", "reasoning_tokens")
